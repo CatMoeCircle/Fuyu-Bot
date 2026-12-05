@@ -97,7 +97,7 @@ async fn run_async(app_options: AppOptions, root: PathBuf) -> Result<(), String>
                             log_runtime.set_log_verbosity(level);
                             tracing::info!(
                                 target: "fuyubot::jni",
-                                "运行期日志级别切到 {raw}（{}）",
+                                "运行期日志级别切到 {raw}（{}）；TRACE 含完整宿主链路",
                                 log_level_path(&log_root).display()
                             );
                         }

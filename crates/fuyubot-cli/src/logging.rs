@@ -213,7 +213,7 @@ where
         self.clock.write(&mut writer, ansi)?;
         writer.write_str(" ")?;
 
-        // TDLib 更新 / 响应：没有级别列，固定词缀——它们只在 `--trace-updates` 时出现，
+        // TDLib 更新 / 响应：没有级别列，固定词缀——TRACE 或 `--trace-updates` 时出现，
         // 混在 TRACE 里反而难认。
         if is_tdlib_update(meta.target()) {
             write_tag(&mut writer, "TDLib Update", ansi, MAGENTA)?;

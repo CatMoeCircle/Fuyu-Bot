@@ -24,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fuyubot_core::{Effect, Kernel, KernelError, Plugin};
 use fuyubot_loader::{
@@ -163,6 +163,16 @@ impl App {
             tdlib,
             host,
         } = options;
+        let trace = log_level == LogLevel::Trace;
+        let started = Instant::now();
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::app",
+                "app boot begin tdlib={} plugin_dir={}",
+                tdlib.is_some(),
+                plugin_dir.display()
+            );
+        }
 
         // TDLib 自己的日志默认**直接写 stderr**：面板登录走的是进程内路径，那几行
         // 会盖在 alternate screen 上（不是 `tracing` 发的，`logging::enter_tui` 拦不住）。
@@ -228,6 +238,9 @@ impl App {
             None => None,
         };
 
+        if trace {
+            tracing::trace!(target: "fuyubot::app", "app boot end elapsed={:?}", started.elapsed());
+        }
         Ok(Self {
             kernel,
             loader,
@@ -250,7 +263,12 @@ impl App {
     /// 交给内核之后经 [`AppHost::plugin_report`] 一次性上报——**登录之前**，
     /// 所以登录窗口里 / 登录失败时，宿主也已经拿到了清单与失败原因。
     pub fn load_plugins(&mut self) -> Result<usize, AppError> {
+        let trace = self.loader.runtime().trace_enabled();
+        let started = Instant::now();
         let dir = self.plugin_dir().to_path_buf();
+        if trace {
+            tracing::trace!(target: "fuyubot::app", "app load_plugins begin dir={}", dir.display());
+        }
         let scripts_dir = dir.join("scripts");
         // 目录包与旧形态平铺动态库都在这里；`plugin.json` 存在时**不 dlopen**。
         let entries =
@@ -350,11 +368,24 @@ impl App {
         // 那之后才「能查」等于最需要它的时候没有。
         self.host.plugin_report(&self.plugin_report_json());
         tracing::info!(target: "fuyubot::app", "插件已交给内核：{count} 个");
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::app",
+                "app load_plugins end scanned={} loaded={count} elapsed={:?}",
+                self.load.scanned,
+                started.elapsed()
+            );
+        }
         Ok(count)
     }
 
     /// ⑥ 登录 + `getMe`。`login: false` 或没接 TDLib 时是 [`AppError::NoSession`]。
     pub fn login(&mut self) -> Result<(), AppError> {
+        let trace = self.loader.runtime().trace_enabled();
+        let started = Instant::now();
+        if trace {
+            tracing::trace!(target: "fuyubot::app", "app login begin");
+        }
         let settings = self.settings.as_ref().ok_or(AppError::NoSession)?;
         let parameters = settings.parameters.clone();
         let (account, budget) = (settings.account, settings.login_budget);
@@ -382,14 +413,32 @@ impl App {
             None => tracing::warn!(target: "fuyubot::app", "getMe 没拿到（不影响运行）"),
         }
         self.host.state(AppState::Ready, "已登录，开始分发更新");
+        if trace {
+            tracing::trace!(target: "fuyubot::app", "app login end elapsed={:?}", started.elapsed());
+        }
         Ok(())
     }
 
     /// ⑦ 开分发。没接 TDLib = `None`（回放 / `--no-tdlib`）。
     pub fn dispatch(&self) -> Option<ReceiveLoop> {
-        self.session
+        let trace = self.loader.runtime().trace_enabled();
+        let started = Instant::now();
+        if trace {
+            tracing::trace!(target: "fuyubot::app", "app dispatch begin");
+        }
+        let receive = self
+            .session
             .as_ref()
-            .map(|session| self.pipeline.spawn_dispatch(session.client()))
+            .map(|session| self.pipeline.spawn_dispatch(session.client()));
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::app",
+                "app dispatch end started={} elapsed={:?}",
+                receive.is_some(),
+                started.elapsed()
+            );
+        }
+        receive
     }
 
     /// 收摊：停接收循环 → 卸插件（`plugin_stop`）→ TDLib 关会话刷盘。返回「TDLib 是否确认关闭」。
@@ -410,6 +459,11 @@ impl App {
         receive: Option<ReceiveLoop>,
         close_budget: Duration,
     ) -> Result<bool, AppError> {
+        let trace = self.loader.runtime().trace_enabled();
+        let started = Instant::now();
+        if trace {
+            tracing::trace!(target: "fuyubot::app", "app shutdown begin");
+        }
         // 每一段都上报一次：Android 的 `nativeStop` 超时（8s）后，`last_error()` 里会带上
         // 「最后停在哪个阶段」——这是那时唯一还拿得到的现场（日志可能还没刷进文件）。
         self.host.state(AppState::Stopping, "停接收循环");
@@ -417,12 +471,18 @@ impl App {
             receive.stop();
             receive.join().await;
         }
+        if trace {
+            tracing::trace!(target: "fuyubot::app", "app shutdown receive stopped elapsed={:?}", started.elapsed());
+        }
 
         // 插件先退：此刻 TDLib 还活着，`plugin_stop` 里调宿主是合法状态。
         self.host
             .state(AppState::Stopping, "卸载插件（等 plugin_stop）");
         self.plugins.clear();
         let stopped = self.kernel.stop().await;
+        if trace {
+            tracing::trace!(target: "fuyubot::app", "app shutdown plugins stopped elapsed={:?}", started.elapsed());
+        }
         // 管线攥着客户端的一份 `Arc`；先放手，后面的 `close` 才是唯一碰它的人。
         drop(self.pipeline);
 
@@ -436,6 +496,13 @@ impl App {
         // 卸载有错也**先把会话关干净**再往上抛：刷盘比报错重要（否则下次冷启动要重建）。
         stopped?;
         self.host.state(AppState::Stopped, "已停止");
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::app",
+                "app shutdown end closed={closed} elapsed={:?}",
+                started.elapsed()
+            );
+        }
         Ok(closed)
     }
 

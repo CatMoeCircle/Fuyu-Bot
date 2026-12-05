@@ -158,7 +158,8 @@ struct RunArgs {
     replay_wait: Option<u64>,
     /// 覆盖 `[plugins].log_level`：error / warn / info / debug / trace。
     ///
-    /// 调试时不用改配置就能把插件日志打到最细（trace = 全打）。
+    /// 调试时不用改配置就能把插件日志打到最细；trace 还会记录原始更新、TDLib 请求 / 响应、
+    /// 中间件、事件回调、服务 / 工具调用等完整宿主链路。
     /// 与配置共用同一份解析，写错会当场报错指路。
     #[arg(long, value_name = "LEVEL")]
     log_level: Option<String>,
@@ -168,10 +169,10 @@ struct RunArgs {
     /// 不传 = 全收。
     #[arg(long = "log-plugin", value_name = "NAME")]
     log_plugin: Vec<String>,
-    /// 调试用：把 TDLib 发来的**每一条**原始更新 / 响应 JSON 打到 stderr。
+    /// 兼容开关：不调日志级别，也把 TDLib 发来的**每一条**原始更新 / 响应 JSON 打到 stderr。
     ///
     /// 里面含消息内容，别在正式环境开；要查「某个错误为什么没有 code」这类问题时
-    /// 它就是现场——`cargo dev` 已经默认带上这个开关。
+    /// 它就是现场——`--log-level trace` 已包含这些内容，`cargo dev` 仍额外带这个兼容开关。
     #[arg(long)]
     trace_updates: bool,
 }
@@ -457,6 +458,46 @@ mod windows_handle_inheritance {
     }
 }
 
+/// 把「这次 `run` 怎么跑」的开关原样搬到后台子进程上。
+///
+/// 后台实例是**另一个进程**：参数在这里漏一个，前后两次起的就不是同一个 bot。
+/// `--log-level` 漏了子进程会退回 `[plugins].log_level`；`--trace-updates` 漏了更糟——
+/// 父进程（面板里按 `s` 起实例时同样带着它）以为开着，daemon 却一条原始更新都不打，
+/// 而且**不会报任何错**。所以这条接力只有一处实现，测试直接盯它。
+fn forward_run_flags(command: &mut std::process::Command, args: &RunArgs) {
+    command.arg("run").arg("--config").arg(&args.config);
+    if let Some(dir) = &args.plugin_dir {
+        command.arg("--plugin-dir").arg(dir);
+    }
+    if args.no_tdlib {
+        command.arg("--no-tdlib");
+    }
+    if args.no_login {
+        command.arg("--no-login");
+    }
+    // `--api-id` 是**非秘密**的覆盖，后台子进程必须拿到同一份（否则前后台用两个 api_id）。
+    if let Some(api_id) = args.api_id {
+        command.arg("--api-id").arg(api_id.to_string());
+    }
+    if let Some(replay) = &args.replay {
+        command.arg("--replay").arg(replay);
+    }
+    if let Some(wait) = &args.replay_wait {
+        command.arg("--replay-wait").arg(wait.to_string());
+    }
+    // 日志过滤也要跟着走：后台进程是另一个进程，不传就等于把过滤丢了。
+    for name in &args.log_plugin {
+        command.arg("--log-plugin").arg(name);
+    }
+    // 这两个同理：漏传不会报错，只会「级别不对、一条原始更新都没有」。
+    if let Some(level) = &args.log_level {
+        command.arg("--log-level").arg(level);
+    }
+    if args.trace_updates {
+        command.arg("--trace-updates");
+    }
+}
+
 /// `run --background` 的父进程：**派生一个没有终端的自己**，等它真起来再返回。
 ///
 /// 不做成「后台线程 + 父进程不退出」：用户要的是「敲完命令就回到提示符」，
@@ -485,30 +526,7 @@ fn run_background(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut command = std::process::Command::new(std::env::current_exe()?);
-    command.arg("run").arg("--config").arg(&args.config);
-    if let Some(dir) = &args.plugin_dir {
-        command.arg("--plugin-dir").arg(dir);
-    }
-    if args.no_tdlib {
-        command.arg("--no-tdlib");
-    }
-    if args.no_login {
-        command.arg("--no-login");
-    }
-    // `--api-id` 是**非秘密**的覆盖，后台子进程必须拿到同一份（否则前后台用两个 api_id）。
-    if let Some(api_id) = args.api_id {
-        command.arg("--api-id").arg(api_id.to_string());
-    }
-    if let Some(replay) = &args.replay {
-        command.arg("--replay").arg(replay);
-    }
-    if let Some(wait) = args.replay_wait {
-        command.arg("--replay-wait").arg(wait.to_string());
-    }
-    // 日志过滤也要跟着走：后台进程是另一个进程，不传就等于把过滤丢了。
-    for name in &args.log_plugin {
-        command.arg("--log-plugin").arg(name);
-    }
+    forward_run_flags(&mut command, &args);
     command
         .stdin(std::process::Stdio::null())
         .stdout(append()?)
@@ -1255,7 +1273,7 @@ async fn run_async(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
             log_level = desired;
             cli!(
                 info,
-                "插件日志级别已切换为 {}",
+                "日志级别已切换为 {}",
                 scaffold::log_level_name(desired)
             );
         }
@@ -2434,6 +2452,36 @@ mod tests {
         }
         // 级别名写错（如 `verbose`）交给 `parse_log_level` 报错，不在 clap 这里。
         assert!(Cli::try_parse_from(["fuyubot", "run", "--log-level", "verbose"]).is_ok());
+
+        // 后台 daemon 必须拿到与前台同一组开关：漏传不会报错，只会「级别不对、原始更新一条没有」。
+        let mut args = RunArgs::default_for_tui();
+        args.background = true;
+        args.log_level = Some("trace".to_owned());
+        args.trace_updates = true;
+        args.log_plugin = vec!["fuyubot.demo".to_owned()];
+        let mut command = std::process::Command::new("fuyubot");
+        forward_run_flags(&mut command, &args);
+        let forwarded: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(forwarded[0], "run");
+        assert!(
+            forwarded.contains(&"--trace-updates".to_owned()),
+            "面板 / 前台的 --trace-updates 必须接力给 daemon：{forwarded:?}"
+        );
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|pair| pair == ["--log-level", "trace"]),
+            "--log-level 也要接力：{forwarded:?}"
+        );
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|pair| pair == ["--log-plugin", "fuyubot.demo"]),
+            "来源过滤保持原样：{forwarded:?}"
+        );
 
         // 来源过滤：可重复，顺序原样保留（打印「只看…」时按用户给的顺序）。
         let cli = Cli::try_parse_from([

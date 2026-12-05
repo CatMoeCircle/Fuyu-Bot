@@ -55,8 +55,8 @@ pub fn redirect_stderr(path: &Path) {
 /// `fuyubot.log` 里永远看不到 DEBUG / TRACE。CLI 的 `logging::init` 同样不挂级别过滤
 /// （那边写明了「级别是 HostRuntime 的事」），这里对齐。
 ///
-/// 噪音不用担心：宿主的 `trace` 事件只有 `--trace-updates` 打开时才有，Android 不开；
-/// 插件日志仍由运行时的门槛在**源头**挡。
+/// 噪音不用担心：宿主的详细 `trace` 事件由 `HostRuntime` 在源头按日志级别挡；
+/// Android 默认 Info，只有壳把 `log-level` 调成 TRACE 才会出现。
 pub fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)

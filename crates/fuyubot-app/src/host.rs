@@ -112,8 +112,8 @@ impl AppHost for SilentHost {
         None
     }
 
-    fn qr(&self, link: &str) {
-        tracing::info!(target: "fuyubot::app", "二维码登录链接：{link}");
+    fn qr(&self, _link: &str) {
+        tracing::info!(target: "fuyubot::app", "二维码登录链接已展示（内容不记入日志）");
     }
 }
 

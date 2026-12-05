@@ -153,7 +153,7 @@ fn is_timestamp(text: &str) -> bool {
 pub fn level(line: &str) -> Option<LogLevel> {
     if let Some((_, token, _, _)) = split(line) {
         return match token {
-            // TDLib 更新只在 `--trace-updates` 时出现，按 TRACE 过级别过滤。
+            // TDLib 更新在 TRACE 或 `--trace-updates` 时出现，按 TRACE 过级别过滤。
             "TDLib Update" => Some(LogLevel::Trace),
             "ERROR" => Some(LogLevel::Error),
             "WARN" => Some(LogLevel::Warn),
