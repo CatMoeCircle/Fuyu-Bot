@@ -41,7 +41,11 @@ resolver = "3"
 # 0.1.9：TDLib 自己的日志改经宿主落盘（日志回调 + `logStreamEmpty` 关掉默认流），
 # 面板的进程内登录不再被 C 库写脏终端；Release 说明改成「更新内容 + 资产表」，
 # Android x86_64 不再标「模拟器」。ABI 仍为 v6，0.1.8 的插件可继续加载。
-version = "0.1.9"
+# 0.1.10：关键词回复与内联消息由宿主统一派发（`fuyubot.host.keywords` / `.keyword` /
+# `.inline`），命令与关键词共用 trigger_reply；`[inline]` 聚合窗口、商店多源
+# `registry_urls`、群里的 /help 自删、TRACE 覆盖完整宿主链路并脱敏。
+# ABI 仍为 v6，0.1.9 的插件可继续加载。
+version = "0.1.10"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"

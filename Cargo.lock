@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-android"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-app",
  "fuyubot-tdlib",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-app"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-core",
  "fuyubot-event",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-cli"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "clap",
  "fuyubot-app",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-event"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-core",
  "serde_json",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-loader"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-abi",
  "fuyubot-core",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-middleware"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-core",
  "serde_json",
@@ -676,21 +676,21 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-plugin-badabi"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-abi",
 ]
 
 [[package]]
 name = "fuyubot-plugin-demo"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-abi",
 ]
 
 [[package]]
 name = "fuyubot-plugin-help"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-abi",
  "fuyubot-simplify",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-plugin-manage"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-abi",
  "fuyubot-simplify",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-plugin-start"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-abi",
  "fuyubot-simplify",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-service"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-core",
  "thiserror 2.0.21",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-simplify"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-abi",
  "fuyubot-core",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-tdlib"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "flate2",
  "fuyubot-tdlib-sys",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "fuyubot-tool"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fuyubot-core",
  "jsonschema",
