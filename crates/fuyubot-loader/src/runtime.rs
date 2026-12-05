@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use fuyubot_abi::{
@@ -25,12 +25,21 @@ use fuyubot_middleware::{
 use fuyubot_service::{ServiceContextExt as _, ServiceHandle as SvcRegistration};
 use fuyubot_simplify::{Simplify, SimplifyError, ops};
 use fuyubot_tdlib::{TdClient, TdlibError, schema::TdApiSchema};
-use fuyubot_tool::{ToolDescriptor, ToolHandle as ToolRegistration, ToolHandlerFn, ToolRegistry};
+use fuyubot_tool::{
+    ToolDescriptor, ToolError, ToolHandle as ToolRegistration, ToolHandlerFn, ToolRegistry,
+};
 use serde_json::{Value, json};
 
 use crate::cache::{CACHE_SERVICE, Cache, CacheKind, DEFAULT_CAPACITY};
 use crate::command::{self, AccountKind, CommandMeta, CommandPolicy, Gate};
 use crate::commands::{CommandRegistry, GlobalRole};
+use crate::inline::{
+    InlineAggregator, InlineAnswer, InlineHandler, InlinePolicy, InlineRegistry, InlineState,
+    PendingQuery, Submit,
+};
+use crate::keywords::{KeywordEntry, KeywordRegistry};
+use crate::trace;
+use crate::trigger::TriggerMeta;
 
 /// 插件日志级别。宿主调 [`HostRuntime::set_log_verbosity`] 时用它，
 /// CLI 也从这里取，省得为了一个枚举去依赖 `fuyubot-abi`。
@@ -122,7 +131,21 @@ struct ScopeInfo {
     alive: bool,
 }
 
-/// 请求号 → 发起它的插件 owner，按插入顺序淘汰。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestKind {
+    Tdlib,
+    Simplify,
+}
+
+#[derive(Clone, Debug)]
+struct RequestMeta {
+    owner: u64,
+    method: String,
+    started: Instant,
+    kind: RequestKind,
+}
+
+/// 请求号 → 发起它的插件 owner 与请求元数据，按插入顺序淘汰。
 ///
 /// 响应回来时 [`take`](Self::take) 出 owner 做定向投递（见 [`HostRuntime::deliver_response`]）。
 /// 容量到 [`REQUEST_OWNER_CAPACITY`] 就挤掉最老的：宁可少一次定向，也不要无界增长。
@@ -131,14 +154,14 @@ struct ScopeInfo {
 /// 长到两倍容量时重建一次（重建后淘汰顺序退化为任意，但有界性仍然成立）。
 #[derive(Default)]
 struct RequestOwners {
-    map: HashMap<u64, u64>,
+    map: HashMap<u64, RequestMeta>,
     order: VecDeque<u64>,
 }
 
 impl RequestOwners {
-    fn insert(&mut self, id: u64, owner: u64) {
+    fn insert(&mut self, id: u64, meta: RequestMeta) {
         // 同一个 id 重复登记不该发生；真发生了就只覆盖，不重复排队。
-        if self.map.insert(id, owner).is_none() {
+        if self.map.insert(id, meta).is_none() {
             self.order.push_back(id);
         }
         while self.map.len() > REQUEST_OWNER_CAPACITY {
@@ -155,8 +178,8 @@ impl RequestOwners {
         }
     }
 
-    /// 取走归属：一条请求只配一次响应。
-    fn take(&mut self, id: u64) -> Option<u64> {
+    /// 取走元数据：一条请求只配一次响应。
+    fn take(&mut self, id: u64) -> Option<RequestMeta> {
         self.map.remove(&id)
     }
 
@@ -271,7 +294,7 @@ pub struct HostRuntime {
     next_waiter: AtomicU64,
     /// 插件经 `log` 打进来的日志，环形缓冲、有上限。
     log_lines: Mutex<VecDeque<String>>,
-    /// 插件日志的门槛：级别数值 **小于等于** 它的才记（`Error = 1 … Trace = 5`）。
+    /// 日志门槛：插件日志与宿主 TRACE 链路都受它控制（`Error = 1 … Trace = 5`）。
     ///
     /// 默认 [`DEFAULT_LOG_VERBOSITY`]。没有它的时候 `api_log` 对每条日志都
     /// `eprintln!`——插件刷 Debug 就是实打实的 stderr 系统调用。
@@ -282,8 +305,8 @@ pub struct HostRuntime {
     /// **插件经 VTable 打进来的**日志：宿主与管线日志不走 [`api_log`]，所以
     /// 过滤某个插件时框架自己的告警仍然看得见。
     log_plugins: Mutex<Option<HashSet<String>>>,
-    /// 原始更新 / 响应的追踪开关（`--trace-updates`）：开了之后管线把 TDLib
-    /// 发来的每一条原始 JSON 打到 stderr（含消息内容，只给调试用）。
+    /// 原始更新 / 响应的兼容追踪开关（`--trace-updates`）。TRACE 级别本身也会开启；
+    /// 这个开关让 Info 级别仍能单独看原始 JSON（含消息内容，只给调试用）。
     trace_updates: AtomicBool,
     /// `list_tools` 的序列化缓存：`(工具表版本号, owner 表版本号, JSON)`。两个都没变就复用。
     ///
@@ -323,11 +346,29 @@ pub struct HostRuntime {
     command_policy: Mutex<CommandPolicy>,
     /// 「bot 账户没配主人」的告警是否已经打过（幂等：登录与启动两处都可能触发）。
     owner_warning: AtomicBool,
-    /// 最近放行的命令 `(chat, message)`：命令回复接口据此判断要不要编辑原消息。
-    command_contexts: Mutex<VecDeque<CommandMeta>>,
-    /// 宿主通过命令回复接口**发出去**的新消息 `(chat, text)`：同名出站更新不再触发命令，
-    /// 防止自己的回复变成新的命令（`update` 通用通道仍然发布）。
-    command_replies: Mutex<VecDeque<(i64, String)>>,
+    /// 最近放行的触发 `(chat, message)`：命令 / 关键词回复接口据此判断要不要编辑原消息。
+    trigger_contexts: Mutex<VecDeque<TriggerMeta>>,
+    /// 宿主通过回复接口**发出去**的新消息 `(chat, text)`：同名出站更新不再触发命令 /
+    /// 关键词，防止自己的回复变成新的触发（`update` 通用通道仍然发布）。
+    reply_fingerprints: Mutex<VecDeque<(i64, String)>>,
+    /// 宿主侧关键词表：插件登记，宿主匹配 + 定向派发。
+    keywords: KeywordRegistry,
+    /// 内置「关键词回复」service 的 vtable（`context` 指向本实例）。
+    keyword_vtable: ServiceVTable,
+    /// 内置「关键词表」service 的 vtable（同上）。
+    keywords_vtable: ServiceVTable,
+    /// 宿主侧内联处理器表（内联消息框架）。
+    inline_handlers: InlineRegistry,
+    /// 内联会话状态：结果 id / 内联消息 id → 归属（结果真正发出去才登记）。
+    inline_state: InlineState,
+    /// 内联查询的聚合器：**等所有派发到的插件都回答（或到期限）再发**。
+    inline_aggregator: InlineAggregator,
+    /// `[inline]` 段策略（等多久、超时要不要发部分结果）。
+    inline_policy: Mutex<InlinePolicy>,
+    /// 自己的弱引用：聚合窗口的定时线程靠它回来（宿主先走，线程就什么也不做）。
+    self_weak: Weak<HostRuntime>,
+    /// 内置「内联消息」service 的 vtable（同上）。
+    inline_vtable: ServiceVTable,
     vtable: HostApiVTable,
     /// 全局配置（路径 + JSON 树）。`get_config` / `set_config` 读写它。
     config: Mutex<ConfigState>,
@@ -667,8 +708,38 @@ impl HostRuntime {
             self_user: Mutex::new(None),
             command_policy: Mutex::new(CommandPolicy::default()),
             owner_warning: AtomicBool::new(false),
-            command_contexts: Mutex::new(VecDeque::new()),
-            command_replies: Mutex::new(VecDeque::new()),
+            trigger_contexts: Mutex::new(VecDeque::new()),
+            reply_fingerprints: Mutex::new(VecDeque::new()),
+            keywords: KeywordRegistry::default(),
+            keyword_vtable: ServiceVTable {
+                name: KEYWORD_SERVICE_C.as_ptr(),
+                version: 1,
+                size: core::mem::size_of::<ServiceVTable>() as u32,
+                context: weak.as_ptr() as *mut c_void,
+                methods: KEYWORD_METHODS.0.as_ptr(),
+                method_count: KEYWORD_METHODS.0.len(),
+            },
+            keywords_vtable: ServiceVTable {
+                name: KEYWORD_REGISTRY_SERVICE_C.as_ptr(),
+                version: 1,
+                size: core::mem::size_of::<ServiceVTable>() as u32,
+                context: weak.as_ptr() as *mut c_void,
+                methods: KEYWORD_REGISTRY_METHODS.0.as_ptr(),
+                method_count: KEYWORD_REGISTRY_METHODS.0.len(),
+            },
+            inline_handlers: InlineRegistry::default(),
+            inline_state: InlineState::default(),
+            inline_aggregator: InlineAggregator::default(),
+            inline_policy: Mutex::new(InlinePolicy::default()),
+            self_weak: weak.clone(),
+            inline_vtable: ServiceVTable {
+                name: INLINE_SERVICE_C.as_ptr(),
+                version: 1,
+                size: core::mem::size_of::<ServiceVTable>() as u32,
+                context: weak.as_ptr() as *mut c_void,
+                methods: INLINE_METHODS.0.as_ptr(),
+                method_count: INLINE_METHODS.0.len(),
+            },
             config: Mutex::new(ConfigState::default()),
             log_plugins: Mutex::new(None),
             owner_names: Mutex::new(HashMap::new()),
@@ -714,6 +785,8 @@ impl HostRuntime {
         rt.provide_identity_service();
         rt.provide_command_service();
         rt.provide_commands_service();
+        rt.provide_keyword_services();
+        rt.provide_inline_service();
         rt.provide_cache_service();
         Ok(rt)
     }
@@ -805,6 +878,46 @@ impl HostRuntime {
                 Ok(effect) => std::mem::forget(effect),
                 Err(e) => self.warn(&format!("预置命令能力表 service {name} 失败: {e}")),
             }
+        }
+    }
+
+    /// 把内置「关键词回复」与「关键词表」两个 service 预置进服务表。
+    ///
+    /// 两个名字分开（与 `fuyubot.host.command` / `.commands` 对称）：
+    /// - `fuyubot.host.keyword` —— 回复一条命中的关键词（`reply`）；
+    /// - `fuyubot.host.keywords` —— 登记 / 注销 / 列出 / 查询关键词表。
+    ///
+    /// 句柄同样故意 `forget`：它们要活到进程结束。
+    fn provide_keyword_services(&self) {
+        for (name, vtable) in [
+            (
+                KEYWORD_SERVICE,
+                &self.keyword_vtable as *const ServiceVTable,
+            ),
+            (
+                KEYWORD_REGISTRY_SERVICE,
+                &self.keywords_vtable as *const ServiceVTable,
+            ),
+        ] {
+            match self
+                .ctx
+                .provide_named(name, AbiService { vtable, owner: 0 })
+            {
+                Ok(effect) => std::mem::forget(effect),
+                Err(e) => self.warn(&format!("预置关键词 service {name} 失败: {e}")),
+            }
+        }
+    }
+
+    /// 把内置「内联消息」service 预置进服务表。
+    fn provide_inline_service(&self) {
+        let vtable = &self.inline_vtable as *const ServiceVTable;
+        match self
+            .ctx
+            .provide_named(INLINE_SERVICE, AbiService { vtable, owner: 0 })
+        {
+            Ok(effect) => std::mem::forget(effect),
+            Err(e) => self.warn(&format!("预置内联消息 service 失败: {e}")),
         }
     }
 
@@ -986,7 +1099,7 @@ impl HostRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let account = self.command_account(&policy);
-        let mut host_reply = |chat_id: i64, text: &str| self.take_command_reply(chat_id, text);
+        let mut host_reply = |chat_id: i64, text: &str| self.take_reply_fingerprint(chat_id, text);
         command::gate(
             payload,
             &policy,
@@ -996,6 +1109,386 @@ impl HostRuntime {
             &self.cache,
             &mut host_reply,
         )
+    }
+
+    /// 关键词闸门：返回**应该派发**的命中（0 条 = 不派发）。
+    ///
+    /// 与命令闸门共用同一套策略（白名单 / 主人 / 管理员 / 角色 / 会话），区别只有两点：
+    /// 1. **不改写** payload（命令会把 `.cmd` 改成 `/cmd`，关键词一个字都不动）；
+    /// 2. 没命中时是空表，而不是「放行 / 拦下」二选一——关键词从不挡消息，
+    ///    命中的消息照样走完管线，只是**额外**多一条定向事件。
+    pub(crate) fn gate_keywords(&self, payload: &Value) -> Vec<crate::keywords::KeywordHit> {
+        let policy = self
+            .command_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let account = self.command_account(&policy);
+        let mut host_reply = |chat_id: i64, text: &str| self.take_reply_fingerprint(chat_id, text);
+        crate::keywords::gate(
+            payload,
+            &policy,
+            account,
+            self.self_user_id(),
+            &self.keywords,
+            &self.cache,
+            &mut host_reply,
+        )
+    }
+
+    /// 宿主派发的「触发」：命中的关键词 + 内联消息的三条链路。
+    ///
+    /// 放在常规通道**之后**调用（管线里紧跟 `publish_update_channels`）：
+    /// 所有观察者先看到原始更新，再把「宿主认定的触发」定向送给归属插件。
+    /// 命令（含被拦下的）不参与关键词匹配——它已经由命令通道处理过了。
+    pub(crate) fn dispatch_triggers(&self, payload: &Value, gate: Gate) {
+        if gate == Gate::Pass {
+            for hit in self.gate_keywords(payload) {
+                self.remember_trigger(hit.meta);
+                let event = crate::keywords::event_payload(payload, &hit.entry);
+                self.emit_scoped_event(hit.entry.owner, KEYWORD_EVENT, &event);
+            }
+        }
+        self.dispatch_inline(payload);
+    }
+
+    /// 内联消息的三条链路：查询派发 / 选中结果 / 按钮回调。
+    ///
+    /// 事件一律 `emit_scoped` 给**归属**插件；查不到归属（插件重启过、旧内联消息）
+    /// 才全局发——宁可多给，不吞事件。
+    fn dispatch_inline(&self, payload: &Value) {
+        match payload.get("@type").and_then(Value::as_str) {
+            Some("updateNewInlineQuery") => {
+                let Some(query_id) = payload.get("id").and_then(Value::as_i64) else {
+                    return;
+                };
+                let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+                let handlers = self.inline_handlers.matching(query);
+                if handlers.is_empty() {
+                    return;
+                }
+                // 同一个归属登记了多个处理器也只**派一次**（一条查询它只能答一次）：
+                // 事件里带上它全部命中了的处理器，怎么合并是它自己的事。
+                let mut groups: Vec<(u64, Vec<InlineHandler>)> = Vec::new();
+                for handler in handlers {
+                    match groups.iter_mut().find(|(owner, _)| *owner == handler.owner) {
+                        Some((_, list)) => list.push(handler),
+                        None => groups.push((handler.owner, vec![handler])),
+                    }
+                }
+                // 先把「该回答的人」定下来：合不合并、谁没答，全按这份名单判。
+                let timeout = self.inline_timeout_ms();
+                let expected = groups
+                    .iter()
+                    .map(|(owner, list)| (*owner, list[0].id.clone()))
+                    .collect::<Vec<_>>();
+                let deadline = Instant::now() + Duration::from_millis(timeout);
+                for pending in self.inline_aggregator.begin(query_id, expected, deadline) {
+                    self.flush_inline_query(pending, FlushReason::Timeout);
+                }
+                for (owner, list) in &groups {
+                    let mut event = payload.clone();
+                    if let Value::Object(object) = &mut event {
+                        object.insert("handler".to_owned(), list[0].to_json());
+                        object.insert(
+                            "handlers".to_owned(),
+                            Value::Array(list.iter().map(InlineHandler::to_json).collect()),
+                        );
+                    }
+                    self.emit_scoped_event(*owner, INLINE_QUERY_EVENT, &event);
+                }
+                // 事件是同步派的：插件在回调里答齐的话上面已经 flush 过，
+                // 这个定时器到点只会空转（窗口已经不在了）。
+                self.schedule_inline_flush(Duration::from_millis(timeout));
+            }
+            Some("updateNewChosenInlineResult") => {
+                let result_id = payload
+                    .get("result_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let owner = self.inline_state.owner_of_result(result_id);
+                if let (Some(owner), Some(message_id)) = (
+                    owner,
+                    payload
+                        .get("inline_message_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty()),
+                ) {
+                    self.inline_state.remember_message(message_id, owner);
+                }
+                match owner {
+                    Some(owner) => self.emit_scoped_event(owner, INLINE_CHOSEN_EVENT, payload),
+                    None => self.emit_event(INLINE_CHOSEN_EVENT, payload),
+                };
+            }
+            Some("updateNewInlineCallbackQuery") => {
+                let owner = payload
+                    .get("inline_message_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| self.inline_state.owner_of_message(id));
+                match owner {
+                    Some(owner) => self.emit_scoped_event(owner, INLINE_CALLBACK_EVENT, payload),
+                    None => self.emit_event(INLINE_CALLBACK_EVENT, payload),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// 发一条**定向**事件（全局订阅 + 该归属）。回调报错只记 warning，不打断管线。
+    fn emit_scoped_event(&self, owner: u64, event_type: &str, payload: &Value) -> usize {
+        match self.events.emit_scoped(owner, event_type, payload) {
+            Ok(count) => {
+                if self.trace_enabled() {
+                    tracing::trace!(
+                        target: "fuyubot::pipeline",
+                        "event {event_type} scope={} listeners={count}",
+                        self.trace_owner(owner)
+                    );
+                }
+                count
+            }
+            Err(e) => {
+                self.warn(&format!("事件 {event_type} 的回调失败（继续）: {e}"));
+                0
+            }
+        }
+    }
+
+    /// 发一条**全局**事件（查不到归属时的兜底）。
+    fn emit_event(&self, event_type: &str, payload: &Value) -> usize {
+        match self.events.emit(event_type, payload) {
+            Ok(count) => count,
+            Err(e) => {
+                self.warn(&format!("事件 {event_type} 的回调失败（继续）: {e}"));
+                0
+            }
+        }
+    }
+
+    /// 内联查询的回答（[`fuyubot.host.inline`] 的 `answer`）。
+    ///
+    /// 一条查询可能派给多个插件：这里只**收下**并记到聚合窗口里，等所有派到的插件都答完
+    /// （或到 [`[inline].timeout_ms`] 的期限）才由宿主合并成**一条** `answerInlineQuery`
+    /// 发出去——TDLib 一次查询只认一次回答，先答先赢会把慢插件的结果丢掉。
+    ///
+    /// 返回：
+    /// - `{"ok":true,"sent":true}` —— 你是最后一个，结果已经发出去；
+    /// - `{"ok":true,"pending":true,"remaining":n,"waiting_for":[…]}` —— 收下了，还在等别人；
+    /// - 错误 —— 窗口已关（发晚了）、没派给你、你答过了、结果形状不对。
+    fn inline_answer(&self, input_json: &str) -> Result<Value, Value> {
+        let input: Value = serde_json::from_str(input_json)
+            .map_err(|e| error_value(format!("入参不是合法 JSON: {e}")))?;
+        let query_id = input
+            .get("inline_query_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| error_value("缺少 inline_query_id"))?;
+        let owner = self
+            .current_caller()
+            .unwrap_or_else(|| self.current_owner());
+        let answer = InlineAnswer::from_input(owner, &input).map_err(|error| error_value(error))?;
+        match self.inline_aggregator.submit(query_id, answer) {
+            Submit::Waiting { remaining } => Ok(json!({
+                "ok": true,
+                "pending": true,
+                "remaining": remaining.len(),
+                "waiting_for": remaining,
+            })),
+            Submit::Ready(pending) => {
+                self.flush_inline_query(pending, FlushReason::Complete);
+                Ok(json!({ "ok": true, "sent": true }))
+            }
+            Submit::Closed => Err(error_value(format!(
+                "内联查询 {query_id} 已经发出去了（聚合窗口已关闭），晚到的回答不会生效；\
+                 把慢的活儿挪到发查询之前，或调大 [inline].timeout_ms"
+            ))),
+            Submit::NotDispatched => Err(error_value("这条内联查询没有派发给你")),
+            Submit::Duplicate => Err(error_value("这条内联查询你已经回答过了")),
+        }
+    }
+
+    /// 聚合窗口的等待上限（[`[inline].timeout_ms`]）。
+    fn inline_timeout_ms(&self) -> u64 {
+        self.inline_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timeout_ms
+    }
+
+    /// 到期限没答齐时要不要发已到的部分（[`[inline].partial_on_timeout`]）。
+    fn inline_partial_on_timeout(&self) -> bool {
+        self.inline_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .partial_on_timeout
+    }
+
+    /// 给聚合窗口挂个定时器：到点把**已经到期**的窗口按超时收摊。
+    ///
+    /// 每个窗口一个短命线程（内联查询是用户发起的、频率低；线程睡到点就退出）。
+    /// 线程只拿 `Weak`：宿主先走它就什么也不做，不会把运行时吊住。
+    /// 多睡 10ms 是给时钟抖动留余量——醒早了窗口还没到期，就没人再管它了。
+    fn schedule_inline_flush(&self, delay: Duration) {
+        let weak = self.self_weak.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay + Duration::from_millis(10));
+            if let Some(rt) = weak.upgrade() {
+                rt.flush_expired_inline_queries();
+            }
+        });
+    }
+
+    /// 把到期的聚合窗口都发出去（定时线程与测试共用）。
+    pub(crate) fn flush_expired_inline_queries(&self) {
+        for pending in self.inline_aggregator.take_due(Instant::now()) {
+            self.flush_inline_query(pending, FlushReason::Timeout);
+        }
+    }
+
+    /// 立刻收掉一条还没发出去的查询（测试 / 诊断用，不等期限）。
+    #[cfg(test)]
+    pub(crate) fn flush_inline_query_now(&self, query_id: i64) -> bool {
+        match self.inline_aggregator.take(query_id) {
+            Some(pending) => {
+                self.flush_inline_query(pending, FlushReason::Timeout);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 合并一次查询的回答，发一条 `answerInlineQuery`。
+    ///
+    /// 结果真正发出去的这一刻才登记归属（选中结果 / 内联按钮回调靠它路由）；
+    /// 没发出去的结果不留记录。
+    fn flush_inline_query(&self, pending: PendingQuery, reason: FlushReason) {
+        let merged = pending.merge();
+        if reason == FlushReason::Timeout && !self.inline_partial_on_timeout() {
+            self.warn(&format!(
+                "内联查询 {} 到期限还有插件没回答（{:?}），[inline].partial_on_timeout = false，本次不发",
+                pending.query_id,
+                pending.remaining()
+            ));
+            return;
+        }
+        if merged.results.is_empty() && merged.button.is_null() {
+            self.warn(&format!(
+                "内联查询 {} 没有任何插件给出结果，本次不回答（没回答的归属：{:?}）",
+                pending.query_id,
+                pending.remaining()
+            ));
+            return;
+        }
+        if merged.next_offset_conflicts {
+            self.warn(&format!(
+                "内联查询 {} 有多个插件给了不同的 next_offset，按派发顺序取第一个；多插件翻页不会合并",
+                pending.query_id
+            ));
+        }
+        for (owner, result) in &merged.results {
+            let Some(id) = result
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            else {
+                continue;
+            };
+            if let Some(previous) = self.inline_state.record_result(id, *owner)
+                && previous != *owner
+            {
+                self.warn(&format!(
+                    "内联结果 id {id} 被多个插件重复使用（{} / {}），选中回调只会派给最新的那个",
+                    self.trace_owner(previous),
+                    self.trace_owner(*owner)
+                ));
+            }
+        }
+        let results = merged
+            .results
+            .iter()
+            .map(|(_, result)| result.clone())
+            .collect::<Vec<_>>();
+        let request = json!({
+            "@type": "answerInlineQuery",
+            "inline_query_id": pending.query_id,
+            "is_personal": merged.is_personal,
+            "button": merged.button,
+            "results": results,
+            "cache_time": merged.cache_time,
+            "next_offset": merged.next_offset,
+        });
+        let request_id = self.td_send_for(0, request);
+        if self.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::pipeline",
+                "inline query {} answered results={} request_id={}",
+                pending.query_id,
+                merged.results.len(),
+                request_id.id
+            );
+        }
+    }
+
+    /// 编辑一条**已经发出去**的内联消息（`fuyubot.host.inline` 的 `edit`）。
+    ///
+    /// 方法名由负载形状决定：带 `input_message_content` 时按内容类型选
+    /// `editInlineMessageText` / `editInlineMessageMedia`；只有 `reply_markup` 时用
+    /// `editInlineMessageReplyMarkup`。知道归属就校验（不是你的就拒绝），
+    /// 不知道（进程重启后）放行——插件重编之后还要能改自己以前发的内联消息。
+    fn inline_edit(&self, input_json: &str) -> Result<Value, Value> {
+        let input: Value = serde_json::from_str(input_json)
+            .map_err(|e| error_value(format!("入参不是合法 JSON: {e}")))?;
+        let inline_message_id = input
+            .get("inline_message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| error_value("缺少 inline_message_id"))?;
+        let payload = input
+            .get("payload")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or_else(|| error_value("缺少 payload"))?;
+        let owner = self
+            .current_caller()
+            .unwrap_or_else(|| self.current_owner());
+        if let Some(known) = self.inline_state.owner_of_message(inline_message_id)
+            && owner != 0
+            && known != owner
+        {
+            return Err(error_value("这条内联消息不是你的（归属对不上）"));
+        }
+        let markup = payload
+            .get("reply_markup")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let request = if let Some(content) = payload.get("input_message_content") {
+            let method = match content.get("@type").and_then(Value::as_str) {
+                Some("inputMessageText") | Some("inputMessageRichMessage") => {
+                    "editInlineMessageText"
+                }
+                _ => "editInlineMessageMedia",
+            };
+            json!({
+                "@type": method,
+                "inline_message_id": inline_message_id,
+                "reply_markup": markup,
+                "input_message_content": content,
+            })
+        } else if markup.is_null() {
+            return Err(error_value(
+                "payload 里要有 input_message_content 或 reply_markup",
+            ));
+        } else {
+            json!({
+                "@type": "editInlineMessageReplyMarkup",
+                "inline_message_id": inline_message_id,
+                "reply_markup": markup,
+            })
+        };
+        let request_id = self.td_send_for(owner, request);
+        Ok(json!({ "ok": true, "request_id": request_id.id }))
     }
 
     /// 配置算出的全局角色（`/help` 经 `fuyubot.host.commands` 的 `role` 方法读）。
@@ -1024,10 +1517,20 @@ impl HostRuntime {
         }
     }
 
-    /// 记下一条放行的命令，供 `command.reply` 判断「要不要编辑原消息」。
-    pub(crate) fn remember_command(&self, meta: CommandMeta) {
+    /// 记下一条放行的触发（命令 / 关键词），供回复接口判断「要不要编辑原消息」。
+    pub(crate) fn remember_trigger(&self, meta: TriggerMeta) {
+        if self.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::trigger",
+                "trigger {} chat={} message={} self_triggered={}",
+                meta.kind.as_str(),
+                meta.chat_id,
+                meta.message_id,
+                meta.self_triggered
+            );
+        }
         let mut contexts = self
-            .command_contexts
+            .trigger_contexts
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         contexts.push_back(meta);
@@ -1036,9 +1539,9 @@ impl HostRuntime {
         }
     }
 
-    /// 查一条命令的上下文（最近的一条优先）。
-    fn find_command(&self, chat_id: i64, message_id: i64) -> Option<CommandMeta> {
-        self.command_contexts
+    /// 查一条触发的上下文（最近的一条优先）。
+    fn find_trigger(&self, chat_id: i64, message_id: i64) -> Option<TriggerMeta> {
+        self.trigger_contexts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -1047,10 +1550,10 @@ impl HostRuntime {
             .copied()
     }
 
-    /// 记下宿主刚发出的一条命令回复（新消息），让它的出站 `updateNewMessage` 不再触发命令。
-    fn remember_command_reply(&self, chat_id: i64, text: &str) {
+    /// 记下宿主刚发出的一条回复（新消息），让它的出站 `updateNewMessage` 不再触发命令 / 关键词。
+    fn remember_host_reply(&self, chat_id: i64, text: &str) {
         let mut replies = self
-            .command_replies
+            .reply_fingerprints
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         replies.push_back((chat_id, text.to_owned()));
@@ -1060,9 +1563,9 @@ impl HostRuntime {
     }
 
     /// 命中并消费一条宿主回复指纹。
-    fn take_command_reply(&self, chat_id: i64, text: &str) -> bool {
+    fn take_reply_fingerprint(&self, chat_id: i64, text: &str) -> bool {
         let mut replies = self
-            .command_replies
+            .reply_fingerprints
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let Some(index) = replies
@@ -1100,6 +1603,9 @@ impl HostRuntime {
         // `[command]` 段：前缀与白名单。写错只回退默认值并告警，不影响启动。
         let (command_policy, command_warnings) = CommandPolicy::from_config(&root);
         warnings.extend(command_warnings);
+        // `[inline]` 段：聚合窗口等多久、超时要不要发部分结果。写错同样只告警。
+        let (inline_policy, inline_warnings) = InlinePolicy::from_config(&root);
+        warnings.extend(inline_warnings);
         for warning in warnings {
             self.warn(&warning);
         }
@@ -1107,6 +1613,7 @@ impl HostRuntime {
             .command_policy
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = command_policy;
+        *self.inline_policy.lock().unwrap_or_else(|e| e.into_inner()) = inline_policy;
 
         // `[cache]`：开关与每种类型的条数上限。类型写错只告警，回退默认值。
         let cache_enabled = match root.pointer("/cache/enabled") {
@@ -1199,6 +1706,16 @@ impl HostRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .get(&owner)
             .cloned()
+    }
+
+    /// TRACE 行里的稳定来源名；宿主与尚未登记的 owner 也有明确标签。
+    pub(crate) fn trace_owner(&self, owner: u64) -> String {
+        if owner == 0 {
+            HOST_TOOL_OWNER.to_owned()
+        } else {
+            self.owner_name(owner)
+                .unwrap_or_else(|| format!("owner#{owner}"))
+        }
     }
 
     /// 读配置：`section` 用**配置文件里的段路径**，与 `fuyubot.toml` 的 `[段]` 一一对应。
@@ -1517,19 +2034,36 @@ impl HostRuntime {
     ///
     /// `include_specific = false` 时**只发 `update` 通用通道**：被闸门拦下的命令仍是
     /// 一条普通更新（raw 监听器照常能看见），只是不进入 `updateNewMessage` 通道，
-    /// 所以 `on_command` 不会响应它。
+    /// 所以 `on_command` 不响应它。
     pub(crate) fn publish_update_channels(
         &self,
         payload: &Value,
         include_specific: bool,
     ) -> fuyubot_core::Result<usize> {
         self.absorb_self_update(payload);
+        let update_type = payload
+            .get("@type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
         let mut total = self.events.emit(UPDATE_EVENT, payload)?;
+        if self.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::pipeline",
+                "update {update_type} channel={UPDATE_EVENT} scope=global listeners={total}"
+            );
+        }
         if include_specific
             && let Some(update_type) = payload.get("@type").and_then(Value::as_str)
             && update_type != UPDATE_EVENT
         {
-            total += self.events.emit(update_type, payload)?;
+            let listeners = self.events.emit(update_type, payload)?;
+            total += listeners;
+            if self.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::pipeline",
+                    "update {update_type} channel={update_type} scope=global listeners={listeners}"
+                );
+            }
         }
         Ok(total)
     }
@@ -1568,9 +2102,22 @@ impl HostRuntime {
             .clone()
     }
 
-    /// 读当前插件日志门槛（语义见上方 `log_verbosity` 字段）。
+    /// 读当前日志门槛（语义见上方 `log_verbosity` 字段）。
     pub fn log_verbosity(&self) -> u32 {
         self.log_verbosity.load(Ordering::Relaxed)
+    }
+
+    /// 宿主详细链路日志（TDLib 请求 / 插件交互 / 中间件）只在 TRACE 开。
+    ///
+    /// CLI / Android 的订阅者为了保留插件日志的动态级别，本身不挂级别过滤；
+    /// 所以这些宿主事件必须在源头挡住，不能只写一个 `trace!` 就默认全天打印。
+    pub fn trace_enabled(&self) -> bool {
+        self.log_verbosity() == LogLevel::Trace as u32
+    }
+
+    /// 原始更新 / 响应：TRACE 级别或兼容开关 `--trace-updates` 任一开启就记录。
+    pub fn trace_update_enabled(&self) -> bool {
+        self.trace_enabled() || self.trace_updates()
     }
 
     /// 设门槛。低于门槛的插件日志**既**不进 [`log_lines`](Self::log_lines) **也**不写 stderr。
@@ -1618,7 +2165,7 @@ impl HostRuntime {
         slot.as_ref().is_none_or(|names| names.contains(name))
     }
 
-    /// 打开 / 关闭原始更新追踪（`--trace-updates`）。
+    /// 打开 / 关闭原始更新兼容追踪（`--trace-updates`）；不控制其它 TRACE 链路日志。
     pub fn set_trace_updates(&self, enabled: bool) {
         self.trace_updates.store(enabled, Ordering::Relaxed);
     }
@@ -1728,22 +2275,37 @@ impl HostRuntime {
     /// 接收循环拿到 `Routed::Response` 时调它。找不到请求归属时按全局投递（`scope = 0`）。
     pub fn deliver_response(&self, payload: &Value) -> fuyubot_core::Result<usize> {
         let request_id = request_id_of(payload);
-        let owner = match request_id {
-            Some(id) => self
-                .request_owners
+        let meta = request_id.and_then(|id| {
+            self.request_owners
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take(id)
-                .unwrap_or(0),
-            None => 0,
-        };
+        });
+        let owner = meta.as_ref().map_or(0, |meta| meta.owner);
+        let trace = self.trace_enabled();
+        let owner_name = trace.then(|| {
+            meta.as_ref()
+                .map(|meta| self.trace_owner(meta.owner))
+                .unwrap_or_else(|| "unmatched".to_owned())
+        });
 
         // 原始 JSON 一个字段都不剥；只额外挂一个数值型的 request_id，方便插件过滤。
         let mut forwarded = payload.clone();
         if let (Some(id), Some(object)) = (request_id, forwarded.as_object_mut()) {
             object.insert("request_id".to_owned(), json!(id));
         }
-        self.events.emit_scoped(owner, RESPONSE_EVENT, &forwarded)
+        let listeners = self.events.emit_scoped(owner, RESPONSE_EVENT, &forwarded)?;
+        if let Some(owner_name) = owner_name {
+            tracing::trace!(
+                target: "fuyubot::pipeline",
+                "td response request_id={request_id:?} owner={owner_name} scope={owner} method={} kind={:?} request_elapsed={:?} outcome={} listeners={listeners}",
+                meta.as_ref().map_or("unknown", |meta| meta.method.as_str()),
+                meta.as_ref().map_or(RequestKind::Tdlib, |meta| meta.kind),
+                meta.as_ref().map_or(Duration::ZERO, |meta| meta.started.elapsed()),
+                if meta.is_some() { "matched" } else { "unknown" }
+            );
+        }
+        Ok(listeners)
     }
 
     /// 发一条**原始 td_api JSON** 并等它自己的响应（宿主侧：JNI / TUI / 测试共用）。
@@ -1762,13 +2324,44 @@ impl HostRuntime {
     /// 等待表是**按调用**建的：每次请求一份槽位 + 一条临时订阅（退出时随句柄退订），
     /// 所以并发调用互不串号，超时也不会留下悬空条目。
     pub fn td_request(&self, request: Value, timeout: Duration) -> Result<Value, TdRequestError> {
+        let trace = self.trace_enabled();
         if !request.is_object() {
+            if trace {
+                tracing::trace!(target: "fuyubot::tdlib", "td request reject source=host reason=not-object");
+            }
             return Err(TdRequestError::NotObject);
         }
-        if request.get("@type").and_then(Value::as_str).is_none() {
+        let Some(method) = request
+            .get("@type")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            if trace {
+                tracing::trace!(target: "fuyubot::tdlib", "td request reject source=host reason=missing-type");
+            }
             return Err(TdRequestError::MissingType);
+        };
+        let started = Instant::now();
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::tdlib",
+                "td request begin source=host method={method} timeout={timeout:?} payload={}",
+                trace::json(&request)
+            );
         }
-        let client = self.td.get().ok_or(TdRequestError::NoTdlib)?.clone();
+        let client = match self.td.get() {
+            Some(client) => client.clone(),
+            None => {
+                if trace {
+                    tracing::trace!(
+                        target: "fuyubot::tdlib",
+                        "td request end source=host method={method} outcome=no-tdlib elapsed={:?}",
+                        started.elapsed()
+                    );
+                }
+                return Err(TdRequestError::NoTdlib);
+            }
+        };
 
         let waiters = Arc::new(TdWaiters::default());
         // 先订阅、再发送：响应可能在 `send` 返回之前就到达接收循环。
@@ -1784,17 +2377,55 @@ impl HostRuntime {
         // 持锁期间只做一次 `td_send`（不阻塞、不等待），不会把接收线程卡住。
         let id = {
             let mut slots = waiters.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let id = client.send(request)?.as_u64();
+            let id = match client.send(request) {
+                Ok(id) => id.as_u64(),
+                Err(error) => {
+                    if trace {
+                        tracing::trace!(
+                            target: "fuyubot::tdlib",
+                            "td request end method={method} outcome=send-error elapsed={:?} error={error}",
+                            started.elapsed()
+                        );
+                    }
+                    return Err(TdRequestError::Send(error));
+                }
+            };
             slots.insert(id, None);
             id
         };
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::tdlib",
+                "td request sent source=host request_id={id} method={method} elapsed={:?}",
+                started.elapsed()
+            );
+        }
 
         match waiters.wait(id, Instant::now() + timeout) {
-            Some(payload) => Ok(payload),
-            None => Err(TdRequestError::Timeout {
-                id,
-                waited: timeout,
-            }),
+            Some(payload) => {
+                if trace {
+                    tracing::trace!(
+                        target: "fuyubot::tdlib",
+                        "td request end source=host request_id={id} method={method} outcome=ok elapsed={:?} response={}",
+                        started.elapsed(),
+                        trace::json(&payload)
+                    );
+                }
+                Ok(payload)
+            }
+            None => {
+                if trace {
+                    tracing::trace!(
+                        target: "fuyubot::tdlib",
+                        "td request end source=host request_id={id} method={method} outcome=timeout elapsed={:?}",
+                        started.elapsed()
+                    );
+                }
+                Err(TdRequestError::Timeout {
+                    id,
+                    waited: timeout,
+                })
+            }
         }
     }
 
@@ -1875,7 +2506,15 @@ impl HostRuntime {
         self.request_owners
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, owner);
+            .insert(
+                id,
+                RequestMeta {
+                    owner,
+                    method: method.clone(),
+                    started: Instant::now(),
+                    kind: RequestKind::Tdlib,
+                },
+            );
 
         let mut log = self.sent_requests.lock().unwrap_or_else(|e| e.into_inner());
         if log.len() >= REQUEST_LOG_CAPACITY {
@@ -1893,11 +2532,19 @@ impl HostRuntime {
     /// 与 [`Self::record_request`] 的区别：这个号**不是**发给 TDLib 的请求，
     /// 所以不进 `sent_requests`（那条留档是「宿主替插件发出去了什么」），
     /// 但仍然要进归属表——不然结果只能全局广播，别人也收得到。
-    fn record_simplify(&self, id: u64, owner: u64) {
+    fn record_simplify(&self, id: u64, owner: u64, op: String) {
         self.request_owners
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, owner);
+            .insert(
+                id,
+                RequestMeta {
+                    owner,
+                    method: format!("simplify:{op}"),
+                    started: Instant::now(),
+                    kind: RequestKind::Simplify,
+                },
+            );
     }
 
     /// 下一个 simplify 操作号。
@@ -1940,9 +2587,27 @@ impl HostRuntime {
     /// 子作用域的 owner 继承自父，所以 owner 整批回滚**连带**子作用域（设计文档 5.2）：
     /// 它们的注册一起撤，条目也从作用域表里摘掉。
     pub(crate) fn rollback_owner(&self, owner: u64) {
-        // 命令能力表也按 owner 整批摘：插件没了，它登记的命令不该还留在 `/help` 里。
+        // 命令能力表 / 关键词表 / 内联处理器也按 owner 整批摘：插件没了，
+        // 它登记的命令、关键词、内联处理器都不该还留着。
         self.commands.remove_owner(owner);
+        self.keywords.remove_owner(owner);
+        self.inline_handlers.remove_owner(owner);
+        // 内联会话状态里也不能留悬空归属（否则回调会被派给一个已经没了的插件）。
+        self.inline_state.clear_owner(owner);
+        // 还在聚合窗口里的查询：把卸载的插件从「该回答的人」里摘掉，凑齐了立刻发
+        // （不然要白等满一个 [inline].timeout_ms）。
+        for pending in self.inline_aggregator.close_owner(owner) {
+            self.flush_inline_query(pending, FlushReason::Complete);
+        }
         let removed = self.take_registrations(|r| r.owner == owner);
+        let removed_count = removed.len();
+        if self.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "plugin {} rollback begin registrations={removed_count}",
+                self.trace_owner(owner)
+            );
+        }
         // 在锁外回滚：句柄的 Drop 会回头去动事件总线 / 工具表。
         // 倒序撤销：与「卸载是加载顺序的倒序」一致，后注册的东西先撤。
         for registration in removed.into_iter().rev() {
@@ -1987,12 +2652,21 @@ impl HostRuntime {
     ///
     /// 只影响这个 scope，同 owner 的其他作用域不受影响——这是「单个脚本独立卸载」的落点。
     pub(crate) fn rollback_scope(&self, scope: u64) {
-        // 脚本插件单独卸载：只摘它这个作用域里登记的命令。
+        // 脚本插件单独卸载：只摘它这个作用域里登记的命令 / 关键词 / 内联处理器。
         self.commands.remove_scope(scope);
+        self.keywords.remove_scope(scope);
+        self.inline_handlers.remove_scope(scope);
         if let Some(info) = self.scopes().get_mut(&scope) {
             info.alive = false;
         }
         let removed = self.take_registrations(|r| r.scope == scope);
+        let removed_count = removed.len();
+        if self.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "scope rollback scope={scope} registrations={removed_count}"
+            );
+        }
         for registration in removed.into_iter().rev() {
             drop(registration);
         }
@@ -2063,36 +2737,64 @@ impl HostRuntime {
                 alive: true,
             },
         );
+        if self.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "scope create handle={handle} owner={} parent={parent}",
+                self.trace_owner(owner)
+            );
+        }
         handle
     }
 
-    /// 进入一个作用域（压到本线程栈顶）。返回 `false` 表示句柄无效或已失效。
+    /// 进入一个作用域（压到本线程栈顶）。返回 false 表示句柄无效或已失效。
     fn scope_enter(&self, handle: u64) -> bool {
         let owner = {
             let scopes = self.scopes();
             let Some(info) = scopes.get(&handle) else {
+                if self.trace_enabled() {
+                    tracing::trace!(target: "fuyubot::plugin", "scope enter handle={handle} outcome=not-found");
+                }
                 return false;
             };
             if !info.alive {
+                if self.trace_enabled() {
+                    tracing::trace!(target: "fuyubot::plugin", "scope enter handle={handle} outcome=dead");
+                }
                 return false;
             }
             info.owner
         };
         SCOPE_STACK.with(|stack| stack.borrow_mut().push((owner, handle)));
+        if self.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "scope enter handle={handle} owner={} outcome=ok",
+                self.trace_owner(owner)
+            );
+        }
         true
     }
 
     /// 离开当前作用域（弹一层）。栈空时是空操作，不会下探到宿主根之下。
     fn scope_leave(&self) {
-        SCOPE_STACK.with(|stack| {
+        let popped = SCOPE_STACK.with(|stack| {
             let mut stack = stack.borrow_mut();
-            if stack.len() > 1 {
-                stack.pop();
-            }
+            if stack.len() > 1 { stack.pop() } else { None }
         });
+        if self.trace_enabled() {
+            match popped {
+                Some((owner, scope)) => tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "scope leave scope={scope} owner={}",
+                    self.trace_owner(owner)
+                ),
+                None => tracing::trace!(target: "fuyubot::plugin", "scope leave outcome=root"),
+            }
+        }
     }
 
-    /// 撤销一个作用域的全部注册并失效句柄。返回 `false` 表示句柄无效。
+    /// 撤销一个作用域的全部注册并失效句柄。返回 false 表示句柄无效。
     fn scope_drop(&self, handle: u64) -> bool {
         let valid = self
             .scopes()
@@ -2100,9 +2802,15 @@ impl HostRuntime {
             .map(|info| info.alive)
             .unwrap_or(false);
         if !valid {
+            if self.trace_enabled() {
+                tracing::trace!(target: "fuyubot::plugin", "scope drop handle={handle} outcome=invalid");
+            }
             return false;
         }
         self.rollback_scope(handle);
+        if self.trace_enabled() {
+            tracing::trace!(target: "fuyubot::plugin", "scope drop handle={handle} outcome=ok");
+        }
         true
     }
 }
@@ -2162,6 +2870,41 @@ unsafe fn plugin_host<'a>(host: *mut c_void) -> Option<&'a PluginHost> {
     // SAFETY: 由调用方保证；两个来源的首地址都是对齐且已初始化的。
     let candidate = unsafe { &*(host as *const PluginHost) };
     (candidate.magic == PLUGIN_HOST_MAGIC).then_some(candidate)
+}
+
+/// ABI 调用的真实归属：插件自己的线程没有作用域栈，只能从 host_ctx 认。
+fn host_owner(rt: &HostRuntime, host: *mut c_void) -> u64 {
+    // SAFETY: 所有 api_* 入口都先通过 runtime(host) 校验过同一个指针。
+    unsafe { plugin_host(host) }
+        .map(|context| context.owner)
+        .unwrap_or_else(|| rt.current_owner())
+}
+
+/// 在 ABI 入口临时恢复归属，同时保留本线程已有的子作用域。
+fn enter_host_owner(rt: &HostRuntime, host: *mut c_void) -> ScopeGuard {
+    let owner = host_owner(rt, host);
+    let scope = rt.current_scope();
+    rt.enter_scope(owner, scope)
+}
+
+/// 工具错误可能携带处理器原始输出；日志只记稳定类别，不把坏 JSON 再抄一遍。
+fn tool_error_code(error: &ToolError) -> &'static str {
+    match error {
+        ToolError::NotFound(_) => "not-found",
+        ToolError::AlreadyRegistered(_) => "already-registered",
+        ToolError::EmptyName => "empty-name",
+        ToolError::BadDescriptor(_) => "bad-descriptor",
+        ToolError::BadSchema { .. } => "bad-schema",
+        ToolError::InvalidInput(_) => "invalid-input",
+        ToolError::InvalidOutput(_) => "invalid-output",
+        ToolError::PermissionDenied { .. } => "permission-denied",
+        ToolError::NoHandler(_) => "no-handler",
+        ToolError::BadFilter(_) => "bad-filter",
+        ToolError::InteriorNul => "interior-nul",
+        ToolError::BadHandlerOutput(_) => "bad-handler-output",
+        ToolError::NotInstalled => "not-installed",
+        ToolError::Kernel(_) => "kernel-error",
+    }
 }
 
 /// # Safety
@@ -2656,6 +3399,22 @@ impl Middleware for CallbackMiddleware {
             return next.run(ctx);
         };
         let _scope = rt.enter_scope(self.owner, self.scope);
+        let trace = rt.trace_enabled();
+        let source = trace.then(|| rt.trace_owner(self.owner));
+        let started = Instant::now();
+        let update_type = ctx
+            .payload
+            .get("@type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if let Some(source) = source.as_deref() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "plugin {source} middleware {} begin update={update_type} payload={}",
+                self.name,
+                trace::json(&ctx.payload)
+            );
+        }
 
         // 插件中间件 panic：接住、记日志、当作没挂这一层继续往下走。
         let code = match panic::catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -2663,14 +3422,41 @@ impl Middleware for CallbackMiddleware {
         })) {
             Ok(code) => code,
             Err(_) => {
+                if let Some(source) = source.as_deref() {
+                    tracing::trace!(
+                        target: "fuyubot::plugin",
+                        "plugin {source} middleware {} end outcome=panic elapsed={:?}",
+                        self.name,
+                        started.elapsed()
+                    );
+                }
                 rt.warn(&format!("插件中间件 {} panic，已捕获；管线继续", self.name));
                 return next.run(ctx);
             }
         };
 
         if code == 0 {
-            next.run(ctx)
+            let result = next.run(ctx);
+            if let Some(source) = source.as_deref() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {source} middleware {} end outcome={} elapsed={:?} payload={}",
+                    self.name,
+                    if result.is_ok() { "ok" } else { "downstream-error" },
+                    started.elapsed(),
+                    trace::json(&ctx.payload)
+                );
+            }
+            result
         } else {
+            if let Some(source) = source.as_deref() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {source} middleware {} end outcome=code:{code} elapsed={:?}",
+                    self.name,
+                    started.elapsed()
+                );
+            }
             Err(format!("插件中间件返回 {code}").into())
         }
     }
@@ -3001,6 +3787,359 @@ unsafe extern "C" fn api_commands_role(
     host_string(&json!({"global": rt.global_role_of(user_id).as_str()}).to_string())
 }
 
+/// 内置「关键词回复」service 的名字。插件经 ABI 的 `call_service` 调它；
+/// `fuyubot-simplify` 的 `Keyword::reply` 也走这里。
+///
+/// 与 `fuyubot.host.command` 是**同一个实现**（[`HostRuntime::trigger_reply`]）：
+/// 入参形状、返回值、编辑 / 发新消息的判定完全一致，区别只在日志来源。
+pub const KEYWORD_SERVICE: &str = "fuyubot.host.keyword";
+
+/// 同一个名字的 `CString` 版（`ServiceVTable.name` 要 NUL 结尾的指针）。
+const KEYWORD_SERVICE_C: &core::ffi::CStr = c"fuyubot.host.keyword";
+
+/// 「关键词回复」service 的方法表（只有 `reply`）。
+struct KeywordMethods([ServiceMethod; 1]);
+
+// SAFETY: 与 `ScopeMethods` 同理：`name` 指向 `'static` 字面量，`func` 是纯函数指针。
+unsafe impl Sync for KeywordMethods {}
+
+static KEYWORD_METHODS: KeywordMethods = KeywordMethods([ServiceMethod {
+    name: c"reply".as_ptr(),
+    func: Some(api_keyword_reply),
+}]);
+
+/// 内置「关键词表」service 的名字。插件在 `start()` 里经它登记关键词；
+/// 闸门与派发读的是同一张表。
+pub const KEYWORD_REGISTRY_SERVICE: &str = "fuyubot.host.keywords";
+
+const KEYWORD_REGISTRY_SERVICE_C: &core::ffi::CStr = c"fuyubot.host.keywords";
+
+/// 「关键词表」service 的方法表。
+///
+/// - `register`：入参 `{keyword, match?, case_sensitive?, description?, role?, scopes?, hidden?, priority?}`；
+/// - `unregister`：入参 `{id}` 或 `{keyword, match?, case_sensitive?}`，只能注销自己的；
+/// - `list`：无参，返回全部条目；
+/// - `match`：入参 `{text}`，返回这条文本命中的条目（宿主同一套匹配，插件不用自己写）。
+struct KeywordRegistryMethods([ServiceMethod; 4]);
+
+// SAFETY: 与 `ScopeMethods` 同理：`name` 指向 `'static` 字面量，`func` 是纯函数指针。
+unsafe impl Sync for KeywordRegistryMethods {}
+
+static KEYWORD_REGISTRY_METHODS: KeywordRegistryMethods = KeywordRegistryMethods([
+    ServiceMethod {
+        name: c"register".as_ptr(),
+        func: Some(api_keywords_register),
+    },
+    ServiceMethod {
+        name: c"unregister".as_ptr(),
+        func: Some(api_keywords_unregister),
+    },
+    ServiceMethod {
+        name: c"list".as_ptr(),
+        func: Some(api_keywords_list),
+    },
+    ServiceMethod {
+        name: c"match".as_ptr(),
+        func: Some(api_keywords_match),
+    },
+]);
+
+/// 事件类型：命中的关键词。
+///
+/// 负载 = **原始 `updateNewMessage` 原样** + `keyword` 字段（命中的条目 JSON）。
+/// 只发给登记这条关键词的插件（`emit_scoped`），别的插件收不到。
+pub const KEYWORD_EVENT: &str = "keyword";
+
+/// 事件类型：内联查询（`updateNewInlineQuery`）。
+///
+/// 负载 = 原始更新 + `handler` 字段（认领它的处理器 JSON）；只发给该处理器归属的插件。
+pub const INLINE_QUERY_EVENT: &str = "inlineQuery";
+
+/// 事件类型：用户选中了内联结果（`updateNewChosenInlineResult`）。
+///
+/// 按 `result_id` 找到回答它的插件定向发；查不到归属（插件重启过）就全局发。
+pub const INLINE_CHOSEN_EVENT: &str = "inlineChosenResult";
+
+/// 事件类型：内联消息上的按钮回调（`updateNewInlineCallbackQuery`）。
+pub const INLINE_CALLBACK_EVENT: &str = "inlineCallbackQuery";
+
+/// 聚合窗口为什么收摊：答齐了还是到期限了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushReason {
+    /// 所有派发到的插件都回答了。
+    Complete,
+    /// 到期限（或原来该回答的插件都卸载了），按 [`[inline].partial_on_timeout`] 决定发不发。
+    Timeout,
+}
+
+/// 内置「内联消息」service 的名字。
+///
+/// 方法：`register` / `unregister` / `list` / `answer` / `edit`。
+/// `answer` 入参 `{inline_query_id, results, cache_time?, next_offset?, is_personal?, button?}`，
+/// 宿主校验「查询派给过你」「还没人回答」后发出 `answerInlineQuery`（先答先赢）。
+/// `edit` 入参 `{inline_message_id, payload}`，按负载形状选 `editInlineMessageText` /
+/// `editInlineMessageMedia` / `editInlineMessageReplyMarkup`。
+pub const INLINE_SERVICE: &str = "fuyubot.host.inline";
+
+const INLINE_SERVICE_C: &core::ffi::CStr = c"fuyubot.host.inline";
+
+/// 「内联消息」service 的方法表。
+struct InlineMethods([ServiceMethod; 5]);
+
+// SAFETY: 与 `ScopeMethods` 同理：`name` 指向 `'static` 字面量，`func` 是纯函数指针。
+unsafe impl Sync for InlineMethods {}
+
+static INLINE_METHODS: InlineMethods = InlineMethods([
+    ServiceMethod {
+        name: c"register".as_ptr(),
+        func: Some(api_inline_register),
+    },
+    ServiceMethod {
+        name: c"unregister".as_ptr(),
+        func: Some(api_inline_unregister),
+    },
+    ServiceMethod {
+        name: c"list".as_ptr(),
+        func: Some(api_inline_list),
+    },
+    ServiceMethod {
+        name: c"answer".as_ptr(),
+        func: Some(api_inline_answer),
+    },
+    ServiceMethod {
+        name: c"edit".as_ptr(),
+        func: Some(api_inline_edit),
+    },
+]);
+
+/// `reply`：插件回复一条命中的关键词（与 `api_command_reply` 同一个实现）。
+unsafe extern "C" fn api_keyword_reply(
+    context: *mut c_void,
+    input: *const c_char,
+) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    // SAFETY: 输入是 NUL 结尾 JSON。
+    let input = unsafe { cstr(input) }.unwrap_or("");
+    match rt.trigger_reply(input) {
+        Ok(value) => host_string(&value.to_string()),
+        Err(error) => {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("关键词回复失败");
+            rt.set_service_error(Some(format!("keyword.reply: {message}")));
+            host_string(&error.to_string())
+        }
+    }
+}
+
+/// `register`：调用者由宿主判定（`current_caller`），插件伪造不了归属。
+unsafe extern "C" fn api_keywords_register(
+    context: *mut c_void,
+    input: *const c_char,
+) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    // SAFETY: 输入是 NUL 结尾 JSON。
+    let input = unsafe { cstr(input) }.unwrap_or("");
+    let value: Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(_) => return host_string(r#"{"error":"不是合法 JSON"}"#),
+    };
+    let owner = rt.current_caller().unwrap_or_else(|| rt.current_owner());
+    let plugin = rt.owner_name(owner);
+    let scope = rt.current_scope();
+    match rt.keywords.register(owner, scope, plugin, &value) {
+        Ok(entry) => {
+            let mut value = entry.to_json();
+            if let Value::Object(object) = &mut value {
+                object.insert("ok".to_owned(), json!(true));
+            }
+            host_string(&value.to_string())
+        }
+        Err(error) => host_string(&json!({ "error": error }).to_string()),
+    }
+}
+
+/// `unregister`：插件只能注销自己的；宿主（owner 0）可以注销任何一条。
+unsafe extern "C" fn api_keywords_unregister(
+    context: *mut c_void,
+    input: *const c_char,
+) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    // SAFETY: 输入是 NUL 结尾 JSON。
+    let input = unsafe { cstr(input) }.unwrap_or("");
+    let Ok(value) = serde_json::from_str::<Value>(input) else {
+        return host_string(r#"{"error":"不是合法 JSON"}"#);
+    };
+    let owner = rt.current_caller().unwrap_or_else(|| rt.current_owner());
+    match rt.keywords.unregister(owner, &value) {
+        Ok(entry) => host_string(&json!({ "ok": true, "id": entry.id }).to_string()),
+        Err(error) => host_string(&json!({ "error": error }).to_string()),
+    }
+}
+
+/// `list`：返回全部关键词条目（诊断 / 面板用）。
+unsafe extern "C" fn api_keywords_list(
+    context: *mut c_void,
+    _input: *const c_char,
+) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    let entries = rt
+        .keywords
+        .list()
+        .iter()
+        .map(KeywordEntry::to_json)
+        .collect::<Vec<_>>();
+    host_string(&Value::Array(entries).to_string())
+}
+
+/// `match`：`{text}` → 这条文本命中的条目（与闸门同一套匹配）。
+unsafe extern "C" fn api_keywords_match(
+    context: *mut c_void,
+    input: *const c_char,
+) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    // SAFETY: 输入是 NUL 结尾 JSON。
+    let input = unsafe { cstr(input) }.unwrap_or("");
+    let value: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+    let Some(text) = value.get("text").and_then(Value::as_str) else {
+        return host_string(r#"{"error":"缺 text"}"#);
+    };
+    let entries = rt
+        .keywords
+        .matches(text)
+        .iter()
+        .map(KeywordEntry::to_json)
+        .collect::<Vec<_>>();
+    host_string(&Value::Array(entries).to_string())
+}
+
+/// `register`：登记一条内联处理器（调用者由宿主判定）。
+unsafe extern "C" fn api_inline_register(
+    context: *mut c_void,
+    input: *const c_char,
+) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    // SAFETY: 输入是 NUL 结尾 JSON。
+    let input = unsafe { cstr(input) }.unwrap_or("");
+    let value: Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(_) => return host_string(r#"{"error":"不是合法 JSON"}"#),
+    };
+    let owner = rt.current_caller().unwrap_or_else(|| rt.current_owner());
+    let plugin = rt.owner_name(owner);
+    let scope = rt.current_scope();
+    match rt.inline_handlers.register(owner, scope, plugin, &value) {
+        Ok(handler) => {
+            let mut value = handler.to_json();
+            if let Value::Object(object) = &mut value {
+                object.insert("ok".to_owned(), json!(true));
+            }
+            host_string(&value.to_string())
+        }
+        Err(error) => host_string(&json!({ "error": error }).to_string()),
+    }
+}
+
+/// `unregister`：`{id}`，只能注销自己的。
+unsafe extern "C" fn api_inline_unregister(
+    context: *mut c_void,
+    input: *const c_char,
+) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    // SAFETY: 输入是 NUL 结尾 JSON。
+    let input = unsafe { cstr(input) }.unwrap_or("");
+    let Ok(value) = serde_json::from_str::<Value>(input) else {
+        return host_string(r#"{"error":"不是合法 JSON"}"#);
+    };
+    let owner = rt.current_caller().unwrap_or_else(|| rt.current_owner());
+    match rt.inline_handlers.unregister(owner, &value) {
+        Ok(handler) => host_string(&json!({ "ok": true, "id": handler.id }).to_string()),
+        Err(error) => host_string(&json!({ "error": error }).to_string()),
+    }
+}
+
+/// `list`：全部内联处理器（诊断 / 面板用）。
+unsafe extern "C" fn api_inline_list(context: *mut c_void, _input: *const c_char) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    let entries = rt
+        .inline_handlers
+        .list()
+        .iter()
+        .map(InlineHandler::to_json)
+        .collect::<Vec<_>>();
+    host_string(&Value::Array(entries).to_string())
+}
+
+/// `answer`：回一条内联查询（先答先赢；`answerInlineQuery` 不等响应）。
+unsafe extern "C" fn api_inline_answer(
+    context: *mut c_void,
+    input: *const c_char,
+) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    // SAFETY: 输入是 NUL 结尾 JSON。
+    let input = unsafe { cstr(input) }.unwrap_or("");
+    match rt.inline_answer(input) {
+        Ok(value) => host_string(&value.to_string()),
+        Err(error) => {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("内联查询回答失败");
+            rt.set_service_error(Some(format!("inline.answer: {message}")));
+            host_string(&error.to_string())
+        }
+    }
+}
+
+/// `edit`：编辑一条已经发出去的内联消息。
+unsafe extern "C" fn api_inline_edit(context: *mut c_void, input: *const c_char) -> *const c_char {
+    // SAFETY: ABI 契约保证 context 来自本运行时。
+    let Some(rt) = (unsafe { runtime(context) }) else {
+        return core::ptr::null();
+    };
+    // SAFETY: 输入是 NUL 结尾 JSON。
+    let input = unsafe { cstr(input) }.unwrap_or("");
+    match rt.inline_edit(input) {
+        Ok(value) => host_string(&value.to_string()),
+        Err(error) => {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("内联消息编辑失败");
+            rt.set_service_error(Some(format!("inline.edit: {message}")));
+            host_string(&error.to_string())
+        }
+    }
+}
+
 /// 内置「TDLib 对象缓存」service 的名字。
 const CACHE_SERVICE_C: &core::ffi::CStr = c"fuyubot.host.cache";
 
@@ -3170,7 +4309,7 @@ unsafe extern "C" fn api_command_reply(
     };
     // SAFETY: 输入是 NUL 结尾 JSON。
     let input = unsafe { cstr(input) }.unwrap_or("");
-    match rt.command_reply(input) {
+    match rt.trigger_reply(input) {
         Ok(value) => host_string(&value.to_string()),
         Err(error) => {
             let message = error
@@ -3245,6 +4384,7 @@ unsafe extern "C" fn api_on(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return SubscriptionHandle::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上。
     let (Some(event_type), Some(callback)) = (unsafe { cstr(update_type) }, callback) else {
         return SubscriptionHandle::INVALID;
@@ -3262,9 +4402,18 @@ unsafe extern "C" fn api_on(
     let owner = rt.current_owner();
     let scope = rt.current_scope();
     let host = host as usize;
+    if rt.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {} subscribe event={event_type} scope={scope} filter={}",
+            rt.trace_owner(owner),
+            trace::text(unsafe { cstr(filter_json) }.unwrap_or(""))
+        );
+    }
+    let callback_event = event_type.to_owned();
     let handle = rt
         .events
-        .on_scoped(owner, event_type.to_owned(), filter, move |payload| {
+        .on_scoped(owner, callback_event.clone(), filter, move |payload| {
             let Ok(text) = CString::new(payload.to_string()) else {
                 return Ok(());
             };
@@ -3273,28 +4422,80 @@ unsafe extern "C" fn api_on(
                 return Ok(());
             };
             let _scope = rt.enter_scope(owner, scope);
+            let trace = rt.trace_enabled();
+            let source = trace.then(|| rt.trace_owner(owner));
+            let started = Instant::now();
+            if let Some(source) = source.as_deref() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {source} callback begin event={callback_event} scope={scope} payload={}",
+                    trace::json(payload)
+                );
+            }
 
             // 插件 panic 在这里被接住：不传播、不 abort，也不打断其余订阅者。
             match panic::catch_unwind(AssertUnwindSafe(|| unsafe {
                 callback(user_data as *mut c_void, text.as_ptr())
             })) {
-                Ok(0) => Ok(()),
-                Ok(code) => Err(format!("插件事件回调返回 {code}").into()),
+                Ok(0) => {
+                    if let Some(source) = source.as_deref() {
+                        tracing::trace!(
+                            target: "fuyubot::plugin",
+                            "plugin {source} callback end event={callback_event} outcome=ok elapsed={:?}",
+                            started.elapsed()
+                        );
+                    }
+                    Ok(())
+                }
+                Ok(code) => {
+                    if let Some(source) = source.as_deref() {
+                        tracing::trace!(
+                            target: "fuyubot::plugin",
+                            "plugin {source} callback end event={callback_event} outcome=code:{code} elapsed={:?}",
+                            started.elapsed()
+                        );
+                    }
+                    Err(format!("插件事件回调返回 {code}").into())
+                }
                 Err(_) => {
+                    if let Some(source) = source.as_deref() {
+                        tracing::trace!(
+                            target: "fuyubot::plugin",
+                            "plugin {source} callback end event={callback_event} outcome=panic elapsed={:?}",
+                            started.elapsed()
+                        );
+                    }
                     rt.warn("插件事件回调 panic，已捕获；管线继续");
                     Ok(())
                 }
             }
         });
 
+    let subscription_id = handle.id();
+    let registration_id = rt.remember(RegistrationKind::Subscription(handle));
+    if rt.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {} subscribed event={event_type} subscription={subscription_id} registration={registration_id}",
+            rt.trace_owner(owner)
+        );
+    }
     SubscriptionHandle {
-        id: rt.remember(RegistrationKind::Subscription(handle)),
+        id: registration_id,
     }
 }
 
 unsafe extern "C" fn api_off(host: *mut c_void, handle: SubscriptionHandle) {
     // SAFETY: ABI 契约保证 host 来自本运行时。
     if let Some(rt) = unsafe { runtime(host) } {
+        if rt.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "plugin {} unsubscribe registration={}",
+                rt.trace_owner(rt.current_owner()),
+                handle.id
+            );
+        }
         rt.forget(handle.id);
     }
 }
@@ -3308,19 +4509,45 @@ unsafe extern "C" fn api_emit(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return -1;
     };
+    let _abi_owner = enter_host_owner(rt, host);
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上。
     let Some(event_type) = (unsafe { cstr(event_type) }) else {
         return -1;
     };
     let payload = parse_json(payload_json).unwrap_or(Value::Null);
+    let owner = rt.current_owner();
+    let trace = rt.trace_enabled();
+    let source = trace.then(|| rt.trace_owner(owner));
+    let started = Instant::now();
+    if let Some(source) = source.as_deref() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {source} emit begin event={event_type} scope={owner} payload={}",
+            trace::json(&payload)
+        );
+    }
     // 插件自己发的事件只发给它自己 + 全局订阅者。
-    match rt
-        .events
-        .emit_scoped(rt.current_owner(), event_type, &payload)
-    {
-        Ok(_) => 0,
+    match rt.events.emit_scoped(owner, event_type, &payload) {
+        Ok(listeners) => {
+            if let Some(source) = source.as_deref() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {source} emit end event={event_type} listeners={listeners} outcome=ok elapsed={:?}",
+                    started.elapsed()
+                );
+            }
+            0
+        }
         Err(e) => {
             rt.warn(&e.to_string());
+            if let Some(source) = source.as_deref() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {source} emit end event={event_type} outcome=error elapsed={:?} error={e}",
+                    started.elapsed()
+                );
+            }
             -1
         }
     }
@@ -3336,6 +4563,7 @@ unsafe extern "C" fn api_register_tool(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return ToolHandle::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上。
     let Some(text) = (unsafe { cstr(descriptor_json) }) else {
         return ToolHandle::INVALID;
@@ -3350,10 +4578,19 @@ unsafe extern "C" fn api_register_tool(
     // ABI 传来的处理器 + user_data 直接塞进描述（签名已对齐）。
     descriptor.handler = handler;
     descriptor.user_data = user_data;
+    let tool_name = descriptor.name.clone();
     match rt.tools.register_tool(descriptor) {
-        Ok(handle) => ToolHandle {
-            id: rt.remember(RegistrationKind::Tool(handle)),
-        },
+        Ok(handle) => {
+            let id = rt.remember(RegistrationKind::Tool(handle));
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} tool register name={tool_name} registration={id}",
+                    rt.trace_owner(rt.current_owner())
+                );
+            }
+            ToolHandle { id }
+        }
         Err(e) => {
             rt.warn(&format!("注册工具失败: {e}"));
             ToolHandle::INVALID
@@ -3370,17 +4607,53 @@ unsafe extern "C" fn api_call_tool(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return RequestId::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上。
     let Some(name) = (unsafe { cstr(name) }) else {
         return RequestId::INVALID;
     };
     let input = parse_json(input_json).unwrap_or(Value::Null);
+    let owner = rt.current_owner();
+    let trace = rt.trace_enabled();
+    let source = trace.then(|| rt.trace_owner(owner));
+    let target = trace.then(|| {
+        rt.tool_owners()
+            .remove(name)
+            .unwrap_or_else(|| "unknown".to_owned())
+    });
+    let started = Instant::now();
+    if let (Some(source), Some(target)) = (source.as_deref(), target.as_deref()) {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "tool {source} -> {target} {name} begin input={}",
+            trace::json(&input)
+        );
+    }
     match rt.tools.call_tool(name, &input) {
-        Ok(call) => RequestId {
-            id: call.request_id.as_u64(),
-        },
+        Ok(call) => {
+            if let (Some(source), Some(target)) = (source.as_deref(), target.as_deref()) {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "tool {source} -> {target} {name} end request_id={} outcome=ok elapsed={:?} output={}",
+                    call.request_id.as_u64(),
+                    started.elapsed(),
+                    trace::json(&call.output)
+                );
+            }
+            RequestId {
+                id: call.request_id.as_u64(),
+            }
+        }
         Err(e) => {
-            rt.warn(&format!("调用工具 {name} 失败: {e}"));
+            let code = tool_error_code(&e);
+            rt.warn(&format!("调用工具 {name} 失败: {code}"));
+            if let (Some(source), Some(target)) = (source.as_deref(), target.as_deref()) {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "tool {source} -> {target} {name} end outcome=error elapsed={:?} error={code}",
+                    started.elapsed()
+                );
+            }
             RequestId::INVALID
         }
     }
@@ -3400,15 +4673,51 @@ unsafe extern "C" fn api_call_tool_result(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return core::ptr::null();
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上。
     let Some(name) = (unsafe { cstr(name) }) else {
         return core::ptr::null();
     };
     let input = parse_json(input_json).unwrap_or(Value::Null);
+    let owner = rt.current_owner();
+    let trace = rt.trace_enabled();
+    let source = trace.then(|| rt.trace_owner(owner));
+    let target = trace.then(|| {
+        rt.tool_owners()
+            .remove(name)
+            .unwrap_or_else(|| "unknown".to_owned())
+    });
+    let started = Instant::now();
+    if let (Some(source), Some(target)) = (source.as_deref(), target.as_deref()) {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "tool {source} -> {target} {name} sync begin input={}",
+            trace::json(&input)
+        );
+    }
     match rt.tools.call_tool(name, &input) {
-        Ok(call) => host_string(&call.output.to_string()),
+        Ok(call) => {
+            if let (Some(source), Some(target)) = (source.as_deref(), target.as_deref()) {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "tool {source} -> {target} {name} sync end request_id={} outcome=ok elapsed={:?} output={}",
+                    call.request_id.as_u64(),
+                    started.elapsed(),
+                    trace::json(&call.output)
+                );
+            }
+            host_string(&call.output.to_string())
+        }
         Err(error) => {
-            rt.warn(&format!("调用工具 {name} 失败: {error}"));
+            let code = tool_error_code(&error);
+            rt.warn(&format!("调用工具 {name} 失败: {code}"));
+            if let (Some(source), Some(target)) = (source.as_deref(), target.as_deref()) {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "tool {source} -> {target} {name} sync end outcome=error elapsed={:?} error={code}",
+                    started.elapsed()
+                );
+            }
             host_string(&json!({ "error": error.to_string() }).to_string())
         }
     }
@@ -3463,6 +4772,7 @@ unsafe extern "C" fn api_provide_service_shared(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return ServiceHandle::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     if vtable.is_null() {
         rt.warn("provide_service_shared 收到了空 vtable");
         return ServiceHandle::INVALID;
@@ -3479,9 +4789,18 @@ unsafe extern "C" fn api_provide_service_shared(
             owner: rt.current_owner(),
         },
     ) {
-        Ok(handle) => ServiceHandle {
-            id: rt.remember(RegistrationKind::Service(handle)),
-        },
+        Ok(handle) => {
+            let id = rt.remember(RegistrationKind::Service(handle));
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} service provide name={name} shared=true methods={} registration={id}",
+                    rt.trace_owner(rt.current_owner()),
+                    unsafe { (*vtable).method_count }
+                );
+            }
+            ServiceHandle { id }
+        }
         Err(e) => {
             rt.warn(&format!("注册共享服务 {name} 失败: {e}"));
             ServiceHandle::INVALID
@@ -3498,6 +4817,7 @@ unsafe extern "C" fn api_provide_service(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return ServiceHandle::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     if vtable.is_null() {
         rt.warn("provide_service 收到了空 vtable");
         return ServiceHandle::INVALID;
@@ -3513,9 +4833,18 @@ unsafe extern "C" fn api_provide_service(
             owner: rt.current_owner(),
         },
     ) {
-        Ok(handle) => ServiceHandle {
-            id: rt.remember(RegistrationKind::Service(handle)),
-        },
+        Ok(handle) => {
+            let id = rt.remember(RegistrationKind::Service(handle));
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} service provide name={name} shared=false methods={} registration={id}",
+                    rt.trace_owner(rt.current_owner()),
+                    unsafe { (*vtable).method_count }
+                );
+            }
+            ServiceHandle { id }
+        }
         Err(e) => {
             rt.warn(&format!("注册服务 {name} 失败: {e}"));
             ServiceHandle::INVALID
@@ -3531,13 +4860,33 @@ unsafe extern "C" fn api_get_service(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return core::ptr::null();
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上。
     let Some(name) = (unsafe { cstr(name) }) else {
         return core::ptr::null();
     };
     match rt.caller_context().resolve::<AbiService>(name) {
-        Ok(service) => service.vtable,
-        Err(_) => core::ptr::null(),
+        Ok(service) => {
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} service resolve name={name} provider={} outcome=ok",
+                    rt.trace_owner(rt.current_owner()),
+                    rt.trace_owner(service.owner)
+                );
+            }
+            service.vtable
+        }
+        Err(_) => {
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} service resolve name={name} outcome=not-found",
+                    rt.trace_owner(rt.current_owner())
+                );
+            }
+            core::ptr::null()
+        }
     }
 }
 
@@ -3577,16 +4926,52 @@ impl HostRuntime {
         method: &str,
         input_json: &str,
     ) -> Result<String, String> {
+        let trace = self.trace_enabled();
+        let started = Instant::now();
+        let caller_name = caller.map_or_else(
+            || HOST_TOOL_OWNER.to_owned(),
+            |owner| self.trace_owner(owner),
+        );
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "service {caller_name} -> {service}.{method} begin input={}",
+                trace::text(input_json)
+            );
+        }
         // 查到的 Arc 要一直持有到调用结束：它是对应表项的唯一强引用，
         // 中间被注销就会让下面的裸指针悬空。
         let Ok(entry) = scope.resolve::<AbiService>(service) else {
+            if trace {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "service {caller_name} -> {service}.{method} end outcome=not-found elapsed={:?}",
+                    started.elapsed()
+                );
+            }
             return Err(format!("没有名为 {service} 的 service"));
         };
         // SAFETY: 表项活着（上面攥着 Arc），指针来自 provide_service 时校验过的 vtable。
         let vtable = unsafe { &*entry.vtable };
         // 提供方的 owner：调用期间要拿它当「执行者」。
         let provider = entry.owner;
-        let input = CString::new(input_json).map_err(|_| "入参含 NUL".to_owned())?;
+        let provider_name = self.trace_owner(provider);
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "service {caller_name} -> {provider_name} {service}.{method} route owner={provider}"
+            );
+        }
+        let input = CString::new(input_json).map_err(|_| {
+            if trace {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "service {caller_name} -> {provider_name} {service}.{method} end outcome=nul-input elapsed={:?}",
+                    started.elapsed()
+                );
+            }
+            "入参含 NUL".to_owned()
+        })?;
         for index in 0..vtable.method_count {
             // SAFETY: method_count 由注册方保证，methods 指向同等数量的连续项。
             let entry = unsafe { &*vtable.methods.add(index) };
@@ -3598,6 +4983,13 @@ impl HostRuntime {
                 continue;
             }
             let Some(func) = entry.func else {
+                if trace {
+                    tracing::trace!(
+                        target: "fuyubot::plugin",
+                        "service {caller_name} -> {provider_name} {service}.{method} end outcome=not-implemented elapsed={:?}",
+                        started.elapsed()
+                    );
+                }
                 return Err(format!("service {service} 的方法 {method} 没有实现"));
             };
             // 调用期间把「谁在调」压在栈顶：被调方的 `current_plugin` 读它。
@@ -3610,12 +5002,35 @@ impl HostRuntime {
             let raw = unsafe { func(vtable.context, input.as_ptr()) };
             if raw.is_null() {
                 // 与 scope service 的约定一致：null = 成功但没有输出。
+                if trace {
+                    tracing::trace!(
+                        target: "fuyubot::plugin",
+                        "service {caller_name} -> {provider_name} {service}.{method} end outcome=ok elapsed={:?}",
+                        started.elapsed()
+                    );
+                }
                 return Ok(String::new());
             }
             // SAFETY: raw 是提供方的 NUL 结尾字符串。
-            return Ok(unsafe { CStr::from_ptr(raw) }
+            let output = unsafe { CStr::from_ptr(raw) }
                 .to_string_lossy()
-                .into_owned());
+                .into_owned();
+            if trace {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "service {caller_name} -> {provider_name} {service}.{method} end outcome=ok elapsed={:?} output={}",
+                    started.elapsed(),
+                    trace::text(&output)
+                );
+            }
+            return Ok(output);
+        }
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "service {caller_name} -> {provider_name} {service}.{method} end outcome=method-not-found elapsed={:?}",
+                started.elapsed()
+            );
         }
         Err(format!("service {service} 没有方法 {method}"))
     }
@@ -3694,6 +5109,7 @@ unsafe extern "C" fn api_td_invoke(host: *mut c_void, method_json: *const c_char
     let Some(rt) = (unsafe { runtime(host) }) else {
         return RequestId::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     let Some(request) = parse_json(method_json) else {
         rt.warn("td_invoke 收到了非法 JSON");
         return RequestId::INVALID;
@@ -3710,6 +5126,7 @@ unsafe extern "C" fn api_td_invoke_simplified(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return RequestId::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上。
     let Some(method) = (unsafe { cstr(method_name) }) else {
         return RequestId::INVALID;
@@ -3735,6 +5152,7 @@ unsafe extern "C" fn api_td_execute(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return core::ptr::null();
     };
+    let _abi_owner = enter_host_owner(rt, host);
     let request = parse_json(request_json).unwrap_or(Value::Null);
     match rt.td_execute(request) {
         Some(response) => host_string(&response.to_string()),
@@ -3755,6 +5173,7 @@ unsafe extern "C" fn api_simplify_invoke(host: *mut c_void, op_json: *const c_ch
     let Some(rt) = (unsafe { runtime_arc(host) }) else {
         return RequestId::INVALID;
     };
+    let _abi_owner = enter_host_owner(&rt, host);
     let Some(request) = parse_json(op_json) else {
         rt.warn("simplify_invoke 收到了非法 JSON");
         return RequestId::INVALID;
@@ -3776,7 +5195,15 @@ unsafe extern "C" fn api_simplify_invoke(host: *mut c_void, op_json: *const c_ch
 
     let owner = rt.current_owner();
     let id = rt.next_simplify_id();
-    rt.record_simplify(id, owner);
+    rt.record_simplify(id, owner, op.clone());
+    if rt.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {} simplify {op} request_id={id} accepted payload={}",
+            rt.trace_owner(owner),
+            trace::json(&request)
+        );
+    }
 
     let busy = rt.simplify_workers.fetch_add(1, Ordering::Relaxed) + 1;
     if busy >= SIMPLIFY_BUSY_WORKERS as u64 {
@@ -3795,6 +5222,13 @@ unsafe extern "C" fn api_simplify_invoke(host: *mut c_void, op_json: *const c_ch
         });
     if let Err(e) = spawn {
         rt.warn(&format!("simplify op `{op}` 起不了工作线程: {e}"));
+        if rt.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "plugin {} simplify {op} request_id={id} rejected error={e}",
+                rt.trace_owner(owner)
+            );
+        }
         rt.simplify_workers.fetch_sub(1, Ordering::Relaxed);
         return RequestId::INVALID;
     }
@@ -3813,12 +5247,23 @@ unsafe extern "C" fn api_simplify_invoke_result(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return core::ptr::null();
     };
+    let _abi_owner = enter_host_owner(rt, host);
     let request = parse_json(op_json).unwrap_or(Value::Null);
     let op = request
         .get(SIMPLIFY_OP_KEY)
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let trace = rt.trace_enabled();
+    let started = Instant::now();
+    if trace {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {} simplify {op} sync begin payload={}",
+            rt.trace_owner(rt.current_owner()),
+            trace::json(&request)
+        );
+    }
     // 认不出的 op 也放进去跑：`run` 会给出 `unknown_op`，比在这里猜「它大概是异步的」准确。
     let outcome = if ops::is_sync_op(&op) || !ops::known_ops().contains(&op.as_str()) {
         ops::run(&rt.simplify(), &request)
@@ -3830,7 +5275,17 @@ unsafe extern "C" fn api_simplify_invoke_result(
             ),
         ))
     };
-    host_string(&ops::to_result_json(&op, outcome).to_string())
+    let result = ops::to_result_json(&op, outcome);
+    if trace {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {} simplify {op} sync end elapsed={:?} result={}",
+            rt.trace_owner(rt.current_owner()),
+            started.elapsed(),
+            trace::json(&result)
+        );
+    }
+    host_string(&result.to_string())
 }
 
 unsafe extern "C" fn api_use_middleware(
@@ -3843,6 +5298,7 @@ unsafe extern "C" fn api_use_middleware(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return MiddlewareHandle::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     let (Some(callback), Some(stage)) = (callback, map_stage(stage)) else {
         rt.warn("use_middleware 收到了空回调或非法阶段号");
         return MiddlewareHandle::INVALID;
@@ -3856,8 +5312,17 @@ unsafe extern "C" fn api_use_middleware(
         user_data: user_data as usize,
     };
     let handle = rt.middleware.use_middleware(stage, middleware);
+    let registration_id = rt.remember(RegistrationKind::Middleware(handle));
+    if rt.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {} middleware register stage={} registration={registration_id}",
+            rt.trace_owner(rt.current_owner()),
+            stage.name()
+        );
+    }
     MiddlewareHandle {
-        id: rt.remember(RegistrationKind::Middleware(handle)),
+        id: registration_id,
     }
 }
 
@@ -3870,6 +5335,7 @@ unsafe extern "C" fn api_wait_for_update(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return WaitHandle::INVALID;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // 过滤器里的 `event_type` 键选通道：等更新用默认的 "update"，等响应用 "response"。
     let (channel, filter) = match filter_parts(filter_json) {
         Ok(parts) => parts,
@@ -3879,6 +5345,16 @@ unsafe extern "C" fn api_wait_for_update(
         }
     };
 
+    let trace = rt.trace_enabled();
+    let source = trace.then(|| rt.trace_owner(rt.current_owner()));
+    let started = Instant::now();
+    if let Some(source) = source.as_deref() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {source} wait begin channel={channel} timeout_ms={timeout_ms} filter={}",
+            trace::text(unsafe { cstr(filter_json) }.unwrap_or(""))
+        );
+    }
     let waiter = Arc::new(Waiter::default());
     let id = rt.next_waiter.fetch_add(1, Ordering::Relaxed);
     rt.waiters
@@ -3886,7 +5362,7 @@ unsafe extern "C" fn api_wait_for_update(
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, Arc::clone(&waiter));
 
-    let subscription = rt.events.on(channel, filter, {
+    let subscription = rt.events.on(channel.clone(), filter, {
         let waiter = Arc::clone(&waiter);
         move |payload| {
             let mut slot = waiter.result.lock().unwrap_or_else(|e| e.into_inner());
@@ -3932,6 +5408,14 @@ unsafe extern "C" fn api_wait_for_update(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    if let Some(source) = source.as_deref() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {source} wait end id={id} channel={channel} matched={matched} elapsed={:?} payload={}",
+            started.elapsed(),
+            payload.as_ref().map_or_else(|| "null".to_owned(), |value| trace::json(value))
+        );
+    }
     WaitHandle {
         id,
         matched: u32::from(matched),
@@ -3947,6 +5431,7 @@ unsafe extern "C" fn api_cancel_wait(host: *mut c_void, handle: WaitHandle) {
     let Some(rt) = (unsafe { runtime(host) }) else {
         return;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     let waiter = rt
         .waiters
         .lock()
@@ -3956,6 +5441,21 @@ unsafe extern "C" fn api_cancel_wait(host: *mut c_void, handle: WaitHandle) {
     if let Some(waiter) = waiter {
         waiter.cancelled.store(true, Ordering::SeqCst);
         waiter.ready.notify_all();
+        if rt.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "plugin {} wait cancel id={} outcome=ok",
+                rt.trace_owner(rt.current_owner()),
+                handle.id
+            );
+        }
+    } else if rt.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {} wait cancel id={} outcome=not-found",
+            rt.trace_owner(rt.current_owner()),
+            handle.id
+        );
     }
 }
 
@@ -3975,6 +5475,7 @@ unsafe extern "C" fn api_get_config(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return core::ptr::null();
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上；NULL 当空串（= 自己）。
     let section = unsafe { cstr(section) }.unwrap_or("");
     let key = unsafe { cstr(key) }.unwrap_or("");
@@ -3994,8 +5495,26 @@ unsafe extern "C" fn api_get_config(
         section
     };
     match rt.read_config(section, key) {
-        Some(value) => host_string(&value.to_string()),
-        None => core::ptr::null(),
+        Some(value) => {
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} config get section={section} key={key} outcome=ok",
+                    rt.trace_owner(rt.current_owner())
+                );
+            }
+            host_string(&value.to_string())
+        }
+        None => {
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} config get section={section} key={key} outcome=not-found",
+                    rt.trace_owner(rt.current_owner())
+                );
+            }
+            core::ptr::null()
+        }
     }
 }
 
@@ -4008,16 +5527,31 @@ unsafe extern "C" fn api_set_config(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return -1;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上；key 空串 = 覆盖整段。
     let key = unsafe { cstr(key) }.unwrap_or("");
     let value = unsafe { cstr(value_json) }.unwrap_or("null");
     match rt.write_config(None, key, value) {
         Ok(()) => {
             rt.set_service_error(None);
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} config set key={key} outcome=ok",
+                    rt.trace_owner(rt.current_owner())
+                );
+            }
             0
         }
         Err(e) => {
             rt.warn(&format!("写配置被拒: {e}"));
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} config set key={key} outcome=error",
+                    rt.trace_owner(rt.current_owner())
+                );
+            }
             rt.set_service_error(Some(format!("set_config: {e}")));
             -1
         }
@@ -4039,6 +5573,7 @@ unsafe extern "C" fn api_set_config_section(
     let Some(rt) = (unsafe { runtime(host) }) else {
         return -1;
     };
+    let _abi_owner = enter_host_owner(rt, host);
     // SAFETY: 同上；section 空串 = 没指定目标（拒绝，不猜）。
     let section = unsafe { cstr(section) }.unwrap_or("");
     let key = unsafe { cstr(key) }.unwrap_or("");
@@ -4046,10 +5581,24 @@ unsafe extern "C" fn api_set_config_section(
     match rt.write_config(Some(section), key, value) {
         Ok(()) => {
             rt.set_service_error(None);
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} config set section={section} key={key} outcome=ok",
+                    rt.trace_owner(rt.current_owner())
+                );
+            }
             0
         }
         Err(e) => {
             rt.warn(&format!("跨插件写配置被拒（目标 {section}）: {e}"));
+            if rt.trace_enabled() {
+                tracing::trace!(
+                    target: "fuyubot::plugin",
+                    "plugin {} config set section={section} key={key} outcome=error",
+                    rt.trace_owner(rt.current_owner())
+                );
+            }
             rt.set_service_error(Some(format!("set_config_section({section}): {e}")));
             -1
         }
@@ -4073,10 +5622,27 @@ impl HostRuntime {
     /// 工作线程**不压作用域栈**，所以 `current_owner()` 是 0：op 内部顺手发出的
     /// TDLib 请求算宿主的，它们的中间响应只到全局订阅者，插件看不见。
     fn run_simplify(self: Arc<Self>, id: u64, op: &str, request: &Value) {
+        let trace = self.trace_enabled();
+        let started = Instant::now();
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "simplify {op} request_id={id} begin payload={}",
+                trace::json(request)
+            );
+        }
         let outcome = ops::run(&self.simplify(), request);
         let mut payload = ops::to_result_json(op, outcome);
         if let Value::Object(map) = &mut payload {
             map.insert("request_id".to_owned(), json!(id));
+        }
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "simplify {op} request_id={id} end elapsed={:?} result={}",
+                started.elapsed(),
+                trace::json(&payload)
+            );
         }
         // 归属在 `api_simplify_invoke` 里就登记过了，这里只管投递。
         if let Err(e) = self.deliver_response(&payload) {
@@ -4094,7 +5660,7 @@ impl HostRuntime {
     /// 入参 `payload` 是 [`SendMessageParams`](fuyubot_simplify::SendMessageParams)
     /// 拼好的 `sendMessage` 参数；成功直接返回 TDLib 的最终 `Message`，失败返回
     /// `{"@type":"error",…}`。**阻塞**等 TDLib（`reply_then` 会在工作线程上调它）。
-    fn command_reply(&self, input_json: &str) -> Result<Value, Value> {
+    fn trigger_reply(&self, input_json: &str) -> Result<Value, Value> {
         let input: Value = serde_json::from_str(input_json)
             .map_err(|e| error_value(format!("入参不是合法 JSON: {e}")))?;
         let chat_id = input
@@ -4114,7 +5680,7 @@ impl HostRuntime {
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .unwrap_or(30_000);
-        let meta = self.find_command(chat_id, message_id);
+        let meta = self.find_trigger(chat_id, message_id);
         let has_ephemeral = input
             .get("ephemeral_message_id")
             .and_then(Value::as_i64)
@@ -4223,24 +5789,17 @@ impl HostRuntime {
         }
     }
 
-    /// 回复文本以任一命令头开头时记指纹，防止它再触发命令。
+    /// 记下宿主刚发出去的回复文本：它的出站 `updateNewMessage` 不再触发命令 / 关键词。
+    ///
+    /// **无条件记**（不再只记「看起来像命令」的那些）：关键词回复可能是一句普通中文，
+    /// 不记的话 user 账户会自己触发自己——回复文本又命中同一个关键词，然后无限循环。
+    /// 命令闸门只在他自己那条消息以命令头开头时才消费指纹，关键词闸门消费任意文本，
+    /// 两张闸门共用这一份环形缓冲。
     fn remember_reply_fingerprint(&self, chat_id: i64, request: &Value) {
         let Some(text) = reply_text(request) else {
             return;
         };
-        // 命令头随账号类型变化（bot `/`、user `.`，配了数组则整套替换），
-        // 所以按当前账号取一次再判断，锁只在这段里拿着。
-        let prefixes = {
-            let policy = self
-                .command_policy
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let account = self.command_account(&policy);
-            policy.prefixes_for(account).to_vec()
-        };
-        if command::looks_like_command(text, &prefixes) {
-            self.remember_command_reply(chat_id, text);
-        }
+        self.remember_host_reply(chat_id, text);
     }
 
     fn td_send(&self, request: Value) -> RequestId {
@@ -4254,6 +5813,16 @@ impl HostRuntime {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_owned();
+        let trace = self.trace_enabled();
+        let source = trace.then(|| self.trace_owner(owner));
+        let started = Instant::now();
+        if let Some(source) = source.as_deref() {
+            tracing::trace!(
+                target: "fuyubot::tdlib",
+                "td request begin source={source} owner={owner} method={method} payload={}",
+                trace::json(&request)
+            );
+        }
         // 真 schema 的**生产消费者**（缺口 13①）：方法名在不在 `---functions---` 里、
         // 参数名认不认得，发之前先校一遍。只警告不拦截——schema 只是同一版
         // `td_api.tl` 的编译期快照，最终裁判仍是 TDLib；硬拒绝会让 schema 与真库
@@ -4269,6 +5838,13 @@ impl HostRuntime {
                 Ok(id) => id.as_u64(),
                 Err(e) => {
                     self.warn(&format!("td_invoke({method}) 失败: {e}"));
+                    if let Some(source) = source.as_deref() {
+                        tracing::trace!(
+                            target: "fuyubot::tdlib",
+                            "td request end source={source} owner={owner} method={method} outcome=send-error elapsed={:?} error={e}",
+                            started.elapsed()
+                        );
+                    }
                     return RequestId::INVALID;
                 }
             },
@@ -4283,7 +5859,15 @@ impl HostRuntime {
             }
         };
 
-        self.record_request(id, owner, method, &request);
+        self.record_request(id, owner, method.clone(), &request);
+        if let Some(source) = source.as_deref() {
+            tracing::trace!(
+                target: "fuyubot::tdlib",
+                "td request end source={source} owner={owner} request_id={id} method={method} outcome={} elapsed={:?}",
+                if self.td.get().is_some() { "sent" } else { "offline" },
+                started.elapsed()
+            );
+        }
         RequestId { id }
     }
 
@@ -4293,11 +5877,52 @@ impl HostRuntime {
     /// ——它当场就有结果，所以插件在事件回调里调它不会把投递线程卡住。
     /// 没接 TDLib（离线测试）时返回 `None`，调用方自己退回默认值。
     fn td_execute(&self, request: Value) -> Option<Value> {
-        let client = self.td.get()?;
+        let trace = self.trace_enabled();
+        let method = request
+            .get("@type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let started = Instant::now();
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::tdlib",
+                "td execute begin source={} method={method} payload={}",
+                self.trace_owner(self.current_owner()),
+                trace::json(&request)
+            );
+        }
+        let Some(client) = self.td.get() else {
+            if trace {
+                tracing::trace!(
+                    target: "fuyubot::tdlib",
+                    "td execute end method={method} outcome=no-tdlib elapsed={:?}",
+                    started.elapsed()
+                );
+            }
+            return None;
+        };
         match client.execute(request) {
-            Ok(response) => Some(response),
+            Ok(response) => {
+                if trace {
+                    tracing::trace!(
+                        target: "fuyubot::tdlib",
+                        "td execute end method={method} outcome=ok elapsed={:?} response={}",
+                        started.elapsed(),
+                        trace::json(&response)
+                    );
+                }
+                Some(response)
+            }
             Err(e) => {
                 self.warn(&format!("td_execute 失败: {e}"));
+                if trace {
+                    tracing::trace!(
+                        target: "fuyubot::tdlib",
+                        "td execute end method={method} outcome=error elapsed={:?} error={e}",
+                        started.elapsed()
+                    );
+                }
                 None
             }
         }
@@ -4641,6 +6266,42 @@ mod tests {
                 .any(|line| line.contains("demo.threaded") && line.contains("from a plugin thread")),
             "外来线程的日志要带插件名：{lines:?}"
         );
+        rt.unregister_owner_name(owner);
+        drop(host);
+    }
+
+    /// 插件自己线程上的 td_invoke 也必须认 host_ctx：否则请求会记到宿主名下，
+    /// 响应定向投递与 TRACE 来源都会一起丢。
+    #[test]
+    fn a_foreign_thread_td_invoke_keeps_plugin_owner() {
+        let rt = runtime();
+        let owner = rt.begin_plugin();
+        rt.register_owner_name(owner, "demo.threaded.td");
+        let host = rt.plugin_host(owner);
+        let ptr = host.vtable_ptr() as usize;
+        let request = CString::new(r#"{"@type":"getMe"}"#).unwrap();
+
+        let id = std::thread::spawn(move || {
+            // SAFETY: ptr 是仍在生命周期内的 PluginHost vtable；HostApi 会取其中的 host_ctx。
+            let api = unsafe { HostApi::from_raw(ptr as *const HostApiVTable) }
+                .expect("插件上下文里的 vtable 应该自洽");
+            api.td_invoke(request.to_str().unwrap()).unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_ne!(id.id, RequestId::INVALID.id);
+
+        let meta = rt
+            .request_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(id.id)
+            .expect("合成请求也应留档");
+        assert_eq!(meta.owner, owner, "外来线程不能把请求记成宿主");
+        assert_eq!(meta.method, "getMe");
+        assert_eq!(meta.kind, RequestKind::Tdlib);
+
+        rt.end_plugin();
         rt.unregister_owner_name(owner);
         drop(host);
     }
@@ -5247,15 +6908,32 @@ mod tests {
         );
     }
 
-    /// 原始更新追踪开关（`--trace-updates`）：默认关，开了就开，可以再关掉。
+    /// TRACE 链路与原始更新兼容开关：各自开关，互不冒充。
     #[test]
     fn trace_updates_toggles() {
         let rt = runtime();
-        assert!(!rt.trace_updates(), "默认不该开着");
+        assert!(!rt.trace_enabled(), "默认 Info 不该开宿主详细链路");
+        assert!(!rt.trace_update_enabled(), "默认不该打原始更新");
+
+        rt.set_log_verbosity(LogLevel::Trace);
+        assert!(rt.trace_enabled(), "TRACE 级别必须开详细链路");
+        assert!(rt.trace_update_enabled(), "TRACE 级别必须包含原始更新");
+
+        rt.set_log_verbosity(LogLevel::Debug);
+        assert!(!rt.trace_enabled(), "DEBUG 不该偷偷升级成 TRACE");
+        assert!(!rt.trace_update_enabled());
+
         rt.set_trace_updates(true);
         assert!(rt.trace_updates());
+        assert!(rt.trace_update_enabled(), "兼容开关仍然只放行原始更新");
+        assert!(
+            !rt.trace_enabled(),
+            "--trace-updates 不该打开全部插件交互日志"
+        );
+
         rt.set_trace_updates(false);
         assert!(!rt.trace_updates());
+        assert!(!rt.trace_update_enabled());
     }
 
     /// `list_tools` 的缓存：工具表没变就复用，注册 / 注销后必须失效。
@@ -6788,6 +8466,699 @@ mod tests {
         .to_string()
     }
 
+    /// 关键词表 service：登记 / 命中 / 注销都经宿主服务走。
+    #[test]
+    fn keyword_service_registers_matches_and_unregisters() {
+        let rt = runtime();
+        let registered = rt
+            .call_service(
+                KEYWORD_REGISTRY_SERVICE,
+                "register",
+                &json!({"keyword": "你好", "match": "contains", "description": "打招呼"})
+                    .to_string(),
+            )
+            .unwrap();
+        let entry: Value = serde_json::from_str(&registered).unwrap();
+        assert_eq!(entry["ok"], json!(true), "{registered}");
+        assert_eq!(entry["keyword"], json!("你好"));
+        assert_eq!(entry["match"], json!("contains"));
+        assert_eq!(entry["role"], json!("user"));
+        assert_eq!(entry["scopes"], json!(["private", "group"]));
+        assert!(
+            entry.get("plugin").is_none(),
+            "宿主自己登记时没有 plugin 字段"
+        );
+
+        let hits = rt
+            .call_service(
+                KEYWORD_REGISTRY_SERVICE,
+                "match",
+                &json!({"text": "嗯，你好呀"}).to_string(),
+            )
+            .unwrap();
+        let hits: Value = serde_json::from_str(&hits).unwrap();
+        assert_eq!(hits.as_array().map(|items| items.len()), Some(1), "{hits}");
+
+        let removed = rt
+            .call_service(
+                KEYWORD_REGISTRY_SERVICE,
+                "unregister",
+                &json!({"keyword": "你好", "match": "contains"}).to_string(),
+            )
+            .unwrap();
+        assert!(removed.contains("\"ok\":true"), "{removed}");
+        let hits = rt
+            .call_service(
+                KEYWORD_REGISTRY_SERVICE,
+                "match",
+                &json!({"text": "你好"}).to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&hits)
+                .unwrap()
+                .as_array()
+                .map(|items| items.len()),
+            Some(0)
+        );
+    }
+
+    /// 命中的关键词只发给登记它的插件（`emit_scoped`）：别的归属一个都收不到。
+    #[test]
+    fn keyword_events_only_reach_the_owner() {
+        let rt = runtime();
+        rt.set_self_user(json!({"id": 1, "type": {"@type": "userTypeBot"}}));
+        let owner = rt.begin_plugin();
+        let registered = rt
+            .call_service(
+                KEYWORD_REGISTRY_SERVICE,
+                "register",
+                &json!({"keyword": "hello", "match": "exact"}).to_string(),
+            )
+            .unwrap();
+        rt.end_plugin();
+        assert!(registered.contains("\"ok\":true"), "{registered}");
+
+        let pipeline = crate::pipeline::UpdatePipeline::new(Arc::clone(&rt));
+        let mine = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&mine);
+        let _mine = rt
+            .events()
+            .on_scoped(owner, KEYWORD_EVENT, None, move |payload| {
+                sink.lock().unwrap().push(payload.clone());
+                Ok(())
+            });
+        let other = Arc::new(Mutex::new(0usize));
+        let sink = Arc::clone(&other);
+        let _other = rt
+            .events()
+            .on_scoped(owner + 1, KEYWORD_EVENT, None, move |_| {
+                *sink.lock().unwrap() += 1;
+                Ok(())
+            });
+
+        pipeline
+            .process_value(command_update("hello", false, 9, 7, 41))
+            .unwrap();
+        let mine = mine.lock().unwrap();
+        assert_eq!(mine.len(), 1, "归属插件应该收到");
+        assert_eq!(mine[0]["keyword"]["keyword"], json!("hello"));
+        assert_eq!(mine[0]["message"]["id"], json!(41), "原始更新原样带过去");
+        assert_eq!(*other.lock().unwrap(), 0, "别的归属不该收到");
+    }
+
+    /// 关键词回复沿用命令的语义：bot 发新消息、user 自己触发的编辑原消息。
+    #[test]
+    fn keyword_reply_follows_the_same_rules_as_commands() {
+        // bot 账户：发新消息 + reply_to。
+        let rt = runtime();
+        rt.set_self_user(json!({"id": 1, "type": {"@type": "userTypeBot"}}));
+        rt.call_service(
+            KEYWORD_REGISTRY_SERVICE,
+            "register",
+            &json!({"keyword": "hello", "match": "exact"}).to_string(),
+        )
+        .unwrap();
+        let update = command_update("hello", false, 9, 7, 41);
+        let hits = rt.gate_keywords(&update);
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].meta.self_triggered);
+        rt.remember_trigger(hits[0].meta);
+        let reply = rt
+            .call_service(KEYWORD_SERVICE, "reply", &reply_input(7, 41, "hi"))
+            .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["@type"], json!("message"));
+        let sent = rt.sent_requests();
+        assert_eq!(sent.last().unwrap().method, "sendMessage");
+        assert_eq!(
+            sent.last().unwrap().params["reply_to"]["message_id"],
+            json!(41)
+        );
+
+        // user 账户自己发的：编辑原消息。
+        let rt = runtime();
+        rt.install_config(None, json!({"telegram": {"account_type": "user"}}));
+        rt.set_self_user(json!({"id": 7, "type": {"@type": "userTypeRegular"}}));
+        rt.call_service(
+            KEYWORD_REGISTRY_SERVICE,
+            "register",
+            &json!({"keyword": "hi", "match": "exact"}).to_string(),
+        )
+        .unwrap();
+        let update = command_update("hi", true, 7, 7, 51);
+        let hits = rt.gate_keywords(&update);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].meta.self_triggered);
+        rt.remember_trigger(hits[0].meta);
+        let reply = rt
+            .call_service(KEYWORD_SERVICE, "reply", &reply_input(7, 51, "你好"))
+            .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["@type"], json!("message"));
+        let sent = rt.sent_requests();
+        assert_eq!(sent.last().unwrap().method, "editMessageText");
+        assert_eq!(sent.last().unwrap().params["message_id"], json!(51));
+    }
+
+    /// 宿主自己发出的回复不能再命中同一个关键词（否则 user 账户会自己触发自己）。
+    #[test]
+    fn a_keyword_reply_does_not_trigger_itself() {
+        let rt = runtime();
+        rt.install_config(
+            None,
+            json!({"telegram": {"account_type": "user"}, "command": {"whitelist": [9]}}),
+        );
+        rt.set_self_user(json!({"id": 7, "type": {"@type": "userTypeRegular"}}));
+        rt.call_service(
+            KEYWORD_REGISTRY_SERVICE,
+            "register",
+            &json!({"keyword": "hi", "match": "exact"}).to_string(),
+        )
+        .unwrap();
+
+        // 白名单用户 9 触发 → 回复是**新消息**，因此记指纹。
+        let update = command_update("hi", false, 9, 9, 61);
+        let hits = rt.gate_keywords(&update);
+        assert_eq!(hits.len(), 1);
+        rt.remember_trigger(hits[0].meta);
+        rt.call_service(KEYWORD_SERVICE, "reply", &reply_input(9, 61, "hi"))
+            .unwrap();
+
+        // 同一个会话里一模一样的一句「hi」不再触发。
+        let again = command_update("hi", true, 7, 9, 62);
+        assert!(
+            rt.gate_keywords(&again).is_empty(),
+            "宿主自己发出去的回复不该再触发关键词"
+        );
+    }
+
+    /// 机器人发的消息不参与关键词匹配（防两个 bot 互相触发到天荒地老）。
+    /// 判据是缓存里 `user.type.@type == "userTypeBot"`；缓存里没有就按不是 bot 放行。
+    #[test]
+    fn keyword_gate_ignores_bot_senders() {
+        let rt = runtime();
+        rt.set_self_user(json!({"id": 1, "type": {"@type": "userTypeBot"}}));
+        rt.call_service(
+            KEYWORD_REGISTRY_SERVICE,
+            "register",
+            &json!({"keyword": "hello", "match": "exact"}).to_string(),
+        )
+        .unwrap();
+
+        // 9 号是机器人：它的「hello」不该派发。
+        rt.apply_cache_update(&json!({
+            "@type": "updateUser",
+            "user": {
+                "id": 9,
+                "type": {"@type": "userTypeBot", "can_be_edited": false, "is_inline": false}
+            }
+        }));
+        assert!(
+            rt.gate_keywords(&command_update("hello", false, 9, 7, 41))
+                .is_empty(),
+            "机器人发的消息不该触发关键词"
+        );
+
+        // 10 号是普通用户：照旧触发。
+        rt.apply_cache_update(&json!({
+            "@type": "updateUser",
+            "user": {"id": 10, "type": {"@type": "userTypeRegular"}}
+        }));
+        assert_eq!(
+            rt.gate_keywords(&command_update("hello", false, 10, 7, 42))
+                .len(),
+            1
+        );
+    }
+
+    /// 内联查询：派发给认领它的处理器；单插件答完就立刻发，重复回答会被拒。
+    fn inline_answer_input(query_id: i64, result_ids: &[&str]) -> Value {
+        json!({
+            "inline_query_id": query_id,
+            "cache_time": 0,
+            "results": result_ids
+                .iter()
+                .map(|id| json!({
+                    "@type": "inputInlineQueryResultArticle",
+                    "id": id,
+                    "url": "",
+                    "title": id,
+                    "description": "",
+                    "thumbnail_url": "",
+                    "thumbnail_width": 0,
+                    "thumbnail_height": 0,
+                    "reply_markup": null,
+                    "input_message_content": {
+                        "@type": "inputMessageText",
+                        "text": {"@type": "formattedText", "text": id, "entities": []}
+                    }
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// 以插件身份登记内联处理器；返回宿主分给它的归属 id。
+    fn register_inline_as(rt: &Arc<HostRuntime>, spec: Value) -> u64 {
+        let owner = rt.begin_plugin();
+        let registered = rt
+            .call_service(INLINE_SERVICE, "register", &spec.to_string())
+            .unwrap();
+        assert!(registered.contains("\"ok\":true"), "{registered}");
+        rt.end_plugin();
+        owner
+    }
+
+    /// 以某个归属的身份回答（模拟插件在自己的线程上经 ABI 调服务）。
+    fn answer_inline_as(rt: &Arc<HostRuntime>, owner: u64, input: &Value) -> Value {
+        let _guard = rt.enter_owner(owner);
+        let raw = rt
+            .call_service(INLINE_SERVICE, "answer", &input.to_string())
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn inline_query_update(query_id: i64, query: &str) -> Value {
+        json!({
+            "@type": "updateNewInlineQuery",
+            "id": query_id,
+            "sender_user_id": 9,
+            "query": query,
+            "offset": ""
+        })
+    }
+
+    /// 两个插件认领同一条查询：**等两家都回答**才发，结果按派发顺序合并成一条。
+    #[test]
+    fn two_inline_plugins_are_merged_into_one_answer() {
+        let rt = runtime();
+        // 等久一点：这条测试靠「两家都答完」，不是靠超时。
+        rt.install_config(None, json!({"inline": {"timeout_ms": 60_000}}));
+        let first = register_inline_as(
+            &rt,
+            json!({"id": "songs", "pattern": "点歌", "match": "prefix"}),
+        );
+        let second = register_inline_as(
+            &rt,
+            json!({"id": "weather", "pattern": "点歌", "match": "prefix"}),
+        );
+        assert!(first < second, "派发顺序按 owner 排");
+
+        let pipeline = crate::pipeline::UpdatePipeline::new(Arc::clone(&rt));
+        pipeline
+            .process_value(inline_query_update(71, "点歌 晴天"))
+            .unwrap();
+
+        // 第一个插件先答：收下，但**不发**。
+        let pending = answer_inline_as(&rt, first, &inline_answer_input(71, &["a1"]));
+        assert_eq!(pending["ok"], json!(true), "{pending}");
+        assert_eq!(pending["pending"], json!(true), "{pending}");
+        assert_eq!(pending["remaining"], json!(1), "{pending}");
+        assert!(
+            rt.sent_requests()
+                .iter()
+                .all(|request| request.method != "answerInlineQuery"),
+            "还没答齐就不该发"
+        );
+
+        // 第二个插件答完：立刻合并成一条发出去。
+        let sent = answer_inline_as(&rt, second, &inline_answer_input(71, &["b1"]));
+        assert_eq!(sent["sent"], json!(true), "{sent}");
+        let requests = rt.sent_requests();
+        let last = requests.last().expect("应该发 answerInlineQuery");
+        assert_eq!(last.method, "answerInlineQuery");
+        assert_eq!(last.params["inline_query_id"], json!(71));
+        assert_eq!(
+            last.params["results"].as_array().map(|items| items.len()),
+            Some(2),
+            "两家结果都要在"
+        );
+        assert_eq!(last.params["results"][0]["id"], json!("a1"), "按派发顺序");
+        assert_eq!(last.params["results"][1]["id"], json!("b1"));
+
+        // 选中结果按 result_id 回到**回答它的**那个插件。
+        let second_seen = Arc::new(Mutex::new(0usize));
+        let sink = Arc::clone(&second_seen);
+        let _scoped = rt
+            .events()
+            .on_scoped(second, INLINE_CHOSEN_EVENT, None, move |_| {
+                *sink.lock().unwrap() += 1;
+                Ok(())
+            });
+        pipeline
+            .process_value(json!({
+                "@type": "updateNewChosenInlineResult", "sender_user_id": 9,
+                "query": "点歌 晴天", "result_id": "b1", "inline_message_id": "im-9"
+            }))
+            .unwrap();
+        assert_eq!(*second_seen.lock().unwrap(), 1, "b1 是第二家给的，路由给它");
+    }
+
+    /// 同一个插件登记了两个都认领的处理器：只派**一条**事件（带 handlers 数组），答一次就够。
+    #[test]
+    fn one_plugin_with_several_handlers_gets_one_event_and_one_vote() {
+        let rt = runtime();
+        rt.install_config(None, json!({"inline": {"timeout_ms": 60_000}}));
+        let owner = rt.begin_plugin();
+        for id in ["songs", "lyrics"] {
+            let registered = rt
+                .call_service(
+                    INLINE_SERVICE,
+                    "register",
+                    &json!({"id": id, "pattern": "点歌", "match": "prefix"}).to_string(),
+                )
+                .unwrap();
+            assert!(registered.contains("\"ok\":true"), "{registered}");
+        }
+        rt.end_plugin();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _listener = rt.events().on(INLINE_QUERY_EVENT, None, move |payload| {
+            sink.lock().unwrap().push(payload.clone());
+            Ok(())
+        });
+        let pipeline = crate::pipeline::UpdatePipeline::new(Arc::clone(&rt));
+        pipeline
+            .process_value(inline_query_update(75, "点歌 晴天"))
+            .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "同一归属只派一条事件");
+        assert_eq!(
+            seen[0]["handlers"].as_array().map(|items| items.len()),
+            Some(2),
+            "事件里要带全部命中的处理器"
+        );
+        drop(seen);
+
+        // 答一次就凑齐了：另一个处理器不用（也不该）再答。
+        let sent = answer_inline_as(&rt, owner, &inline_answer_input(75, &["merged"]));
+        assert_eq!(sent["sent"], json!(true), "{sent}");
+        let late = answer_inline_as(&rt, owner, &inline_answer_input(75, &["second"]));
+        assert_eq!(late["@type"], json!("error"), "第二次回答该被拒：{late}");
+    }
+
+    /// 慢插件：到期限先发已到的部分；晚到的回答**明确报错**，不静默丢。
+    #[test]
+    fn a_slow_plugin_is_dropped_after_the_deadline_and_told_why() {
+        let rt = runtime();
+        rt.install_config(None, json!({"inline": {"timeout_ms": 60_000}}));
+        let fast = register_inline_as(&rt, json!({"id": "fast"}));
+        let slow = register_inline_as(&rt, json!({"id": "slow"}));
+        let pipeline = crate::pipeline::UpdatePipeline::new(Arc::clone(&rt));
+        pipeline
+            .process_value(inline_query_update(72, "随便"))
+            .unwrap();
+
+        let pending = answer_inline_as(&rt, fast, &inline_answer_input(72, &["only-fast"]));
+        assert_eq!(pending["pending"], json!(true), "{pending}");
+
+        // 期限到了（测试里直接收摊，不等 60 秒）：先发已到的部分。
+        assert!(rt.flush_inline_query_now(72));
+        let requests = rt.sent_requests();
+        let last = requests.last().expect("应该发 answerInlineQuery");
+        assert_eq!(last.method, "answerInlineQuery");
+        assert_eq!(
+            last.params["results"].as_array().map(|items| items.len()),
+            Some(1),
+            "只有先到的结果"
+        );
+
+        // 慢插件现在才答：窗口已关，必须明确告诉它。
+        let late = answer_inline_as(&rt, slow, &inline_answer_input(72, &["too-late"]));
+        assert_eq!(late["@type"], json!("error"), "{late}");
+        assert!(
+            late["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("已经发出去了"),
+            "{late}"
+        );
+    }
+
+    /// `[inline].partial_on_timeout = false`：超时没答齐就整条作废，不发半份结果。
+    #[test]
+    fn partial_results_are_dropped_when_partial_on_timeout_is_false() {
+        let rt = runtime();
+        rt.install_config(
+            None,
+            json!({"inline": {"timeout_ms": 60_000, "partial_on_timeout": false}}),
+        );
+        let fast = register_inline_as(&rt, json!({"id": "fast"}));
+        let slow = register_inline_as(&rt, json!({"id": "slow"}));
+        let pipeline = crate::pipeline::UpdatePipeline::new(Arc::clone(&rt));
+        pipeline
+            .process_value(inline_query_update(73, "随便"))
+            .unwrap();
+        answer_inline_as(&rt, fast, &inline_answer_input(73, &["only-fast"]));
+        assert!(rt.flush_inline_query_now(73));
+        assert!(
+            rt.sent_requests()
+                .iter()
+                .all(|request| request.method != "answerInlineQuery"),
+            "配了不发部分结果就一条都不发"
+        );
+        // 慢插件后来答：窗口已经关了。
+        let late = answer_inline_as(&rt, slow, &inline_answer_input(73, &["late"]));
+        assert_eq!(late["@type"], json!("error"), "{late}");
+    }
+
+    /// 插件在窗口里被卸载：把它从「该回答的人」里摘掉，凑齐就立刻发，不白等满超时。
+    #[test]
+    fn unloading_a_plugin_flushes_the_window_without_waiting_for_the_deadline() {
+        let rt = runtime();
+        rt.install_config(None, json!({"inline": {"timeout_ms": 60_000}}));
+        let kept = register_inline_as(&rt, json!({"id": "kept"}));
+        let leaving = register_inline_as(&rt, json!({"id": "leaving"}));
+        let pipeline = crate::pipeline::UpdatePipeline::new(Arc::clone(&rt));
+        pipeline
+            .process_value(inline_query_update(74, "随便"))
+            .unwrap();
+        answer_inline_as(&rt, kept, &inline_answer_input(74, &["kept-1"]));
+
+        // 另一个插件卸载：它不会再回答了，别等到 60 秒。
+        rt.rollback_owner(leaving);
+        let requests = rt.sent_requests();
+        let last = requests.last().expect("应该发 answerInlineQuery");
+        assert_eq!(last.method, "answerInlineQuery");
+        assert_eq!(
+            last.params["results"].as_array().map(|items| items.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn inline_queries_are_dispatched_and_answered_once() {
+        let rt = runtime();
+        rt.set_self_user(json!({"id": 1, "type": {"@type": "userTypeBot"}}));
+        let registered = rt
+            .call_service(
+                INLINE_SERVICE,
+                "register",
+                &json!({"id": "songs", "description": "点歌", "pattern": "点歌", "match": "prefix"})
+                    .to_string(),
+            )
+            .unwrap();
+        let registered: Value = serde_json::from_str(&registered).unwrap();
+        assert_eq!(registered["ok"], json!(true), "{registered}");
+        assert_eq!(registered["id"], json!("songs"));
+        assert_eq!(registered["pattern"], json!("点歌"));
+
+        let pipeline = crate::pipeline::UpdatePipeline::new(Arc::clone(&rt));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _listener = rt.events().on(INLINE_QUERY_EVENT, None, move |payload| {
+            sink.lock().unwrap().push(payload.clone());
+            Ok(())
+        });
+
+        // 不认领的查询（前缀对不上）不派发。
+        pipeline
+            .process_value(json!({
+                "@type": "updateNewInlineQuery", "id": 899, "sender_user_id": 9,
+                "query": "查天气", "offset": ""
+            }))
+            .unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+
+        pipeline
+            .process_value(json!({
+                "@type": "updateNewInlineQuery", "id": 900, "sender_user_id": 9,
+                "query": "点歌 晴天", "offset": ""
+            }))
+            .unwrap();
+        let seen_now = seen.lock().unwrap();
+        assert_eq!(seen_now.len(), 1);
+        assert_eq!(seen_now[0]["handler"]["id"], json!("songs"));
+        assert_eq!(seen_now[0]["query"], json!("点歌 晴天"));
+        drop(seen_now);
+
+        let answer = rt
+            .call_service(
+                INLINE_SERVICE,
+                "answer",
+                &json!({
+                    "inline_query_id": 900,
+                    "cache_time": 30,
+                    "results": [{
+                        "@type": "inputInlineQueryResultArticle",
+                        "id": "r1",
+                        "url": "",
+                        "title": "晴天",
+                        "description": "周杰伦",
+                        "thumbnail_url": "",
+                        "thumbnail_width": 0,
+                        "thumbnail_height": 0,
+                        "reply_markup": null,
+                        "input_message_content": {
+                            "@type": "inputMessageText",
+                            "text": {"@type": "formattedText", "text": "晴天", "entities": []}
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["ok"], json!(true), "{answer}");
+        let sent = rt.sent_requests();
+        let last = sent.last().unwrap();
+        assert_eq!(last.method, "answerInlineQuery");
+        assert_eq!(last.params["inline_query_id"], json!(900));
+        assert_eq!(last.params["cache_time"], json!(30));
+        assert_eq!(last.params["results"][0]["id"], json!("r1"));
+
+        // 先答先赢：第二条回答被拒绝。
+        let again = rt
+            .call_service(
+                INLINE_SERVICE,
+                "answer",
+                &json!({
+                    "inline_query_id": 900,
+                    "results": [{"@type": "inputInlineQueryResultArticle", "id": "r2"}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let again: Value = serde_json::from_str(&again).unwrap();
+        assert_eq!(again["@type"], json!("error"), "{again}");
+        assert!(
+            again["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("已经"),
+            "{again}"
+        );
+    }
+
+    /// 选中结果 / 内联按钮回调按 `result_id` 与 `inline_message_id` 路由回回答它的插件。
+    #[test]
+    fn inline_results_route_back_to_the_answering_plugin() {
+        let rt = runtime();
+        rt.set_self_user(json!({"id": 1, "type": {"@type": "userTypeBot"}}));
+        rt.call_service(
+            INLINE_SERVICE,
+            "register",
+            &json!({"id": "songs", "pattern": "点歌", "match": "prefix"}).to_string(),
+        )
+        .unwrap();
+        let pipeline = crate::pipeline::UpdatePipeline::new(Arc::clone(&rt));
+        let chosen = Arc::new(Mutex::new(0usize));
+        let sink = Arc::clone(&chosen);
+        let _chosen = rt.events().on(INLINE_CHOSEN_EVENT, None, move |_| {
+            *sink.lock().unwrap() += 1;
+            Ok(())
+        });
+        let callbacks = Arc::new(Mutex::new(0usize));
+        let sink = Arc::clone(&callbacks);
+        let _callbacks = rt.events().on(INLINE_CALLBACK_EVENT, None, move |_| {
+            *sink.lock().unwrap() += 1;
+            Ok(())
+        });
+
+        pipeline
+            .process_value(json!({
+                "@type": "updateNewInlineQuery", "id": 901, "sender_user_id": 9,
+                "query": "点歌 晴天", "offset": ""
+            }))
+            .unwrap();
+        rt.call_service(
+            INLINE_SERVICE,
+            "answer",
+            &json!({
+                "inline_query_id": 901,
+                "results": [{"@type": "inputInlineQueryResultArticle", "id": "song-1"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        pipeline
+            .process_value(json!({
+                "@type": "updateNewChosenInlineResult", "sender_user_id": 9,
+                "query": "点歌 晴天", "result_id": "song-1", "inline_message_id": "im-1"
+            }))
+            .unwrap();
+        assert_eq!(*chosen.lock().unwrap(), 1, "选中结果要派回来");
+        pipeline
+            .process_value(json!({
+                "@type": "updateNewInlineCallbackQuery", "id": 55, "sender_user_id": 9,
+                "inline_message_id": "im-1", "chat_instance": 0,
+                "payload": {"@type": "callbackQueryPayloadData", "data": "play"}
+            }))
+            .unwrap();
+        assert_eq!(*callbacks.lock().unwrap(), 1, "内联按钮回调要派回来");
+    }
+
+    /// 编辑已经发出去的内联消息：方法名按负载形状选。
+    #[test]
+    fn inline_messages_are_edited_through_the_service() {
+        let rt = runtime();
+        let edited = rt
+            .call_service(
+                INLINE_SERVICE,
+                "edit",
+                &json!({
+                    "inline_message_id": "im-9",
+                    "payload": {
+                        "input_message_content": {
+                            "@type": "inputMessageText",
+                            "text": {"@type": "formattedText", "text": "新文本", "entities": []}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let edited: Value = serde_json::from_str(&edited).unwrap();
+        assert_eq!(edited["ok"], json!(true), "{edited}");
+        let sent = rt.sent_requests();
+        assert_eq!(sent.last().unwrap().method, "editInlineMessageText");
+        assert_eq!(
+            sent.last().unwrap().params["inline_message_id"],
+            json!("im-9")
+        );
+
+        let edited = rt
+            .call_service(
+                INLINE_SERVICE,
+                "edit",
+                &json!({
+                    "inline_message_id": "im-9",
+                    "payload": {"reply_markup": {"@type": "replyMarkupInlineKeyboard", "rows": []}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let edited: Value = serde_json::from_str(&edited).unwrap();
+        assert_eq!(edited["ok"], json!(true), "{edited}");
+        assert_eq!(
+            rt.sent_requests().last().unwrap().method,
+            "editInlineMessageReplyMarkup"
+        );
+    }
+
     /// 命令回复接口：user 自己触发 → 编辑原命令，bot / 白名单用户触发 → 发新消息。
     /// 返回的始终是 TDLib 的 `Message`（离线时是合成 message）。
     #[test]
@@ -6802,7 +9173,7 @@ mod tests {
         let Gate::Command(meta) = rt.gate_command(&mut own) else {
             panic!("自己发的 .help 应该放行");
         };
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
         let reply = rt
             .call_service(COMMAND_SERVICE, "reply", &reply_input(7, 41, "hi"))
             .unwrap();
@@ -6822,7 +9193,7 @@ mod tests {
             panic!("bot 的 /help 应该放行");
         };
         assert!(!meta.self_triggered);
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
         let reply = rt
             .call_service(COMMAND_SERVICE, "reply", &reply_input(7, 42, "hi"))
             .unwrap();
@@ -6846,7 +9217,7 @@ mod tests {
         let Gate::Command(meta) = rt.gate_command(&mut other) else {
             panic!("白名单里的 .help 应该放行");
         };
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
         let reply = rt
             .call_service(COMMAND_SERVICE, "reply", &reply_input(7, 43, "hi"))
             .unwrap();
@@ -6875,7 +9246,7 @@ mod tests {
         };
         assert_eq!(meta.ephemeral_message_id, Some(555));
         assert_eq!(meta.receiver_user_id, Some(9));
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
 
         let reply = rt
             .call_service(COMMAND_SERVICE, "reply", &reply_input(-100, 61, "hi"))
@@ -6906,7 +9277,7 @@ mod tests {
         let Gate::Command(meta) = rt.gate_command(&mut update) else {
             panic!("bot 的 /help 应该放行");
         };
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
 
         let reply = rt
             .call_service(COMMAND_SERVICE, "reply", &reply_input(7, 63, "hi"))
@@ -6931,7 +9302,7 @@ mod tests {
         let Gate::Command(meta) = rt.gate_command(&mut update) else {
             panic!("bot 的 /help 应该放行");
         };
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
 
         let reply = rt
             .call_service(COMMAND_SERVICE, "reply", &reply_input(-100, 64, "hi"))
@@ -6962,7 +9333,7 @@ mod tests {
             panic!("bot 的 /help 应该放行");
         };
         assert_eq!(meta.receiver_user_id, None);
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
 
         let reply = rt
             .call_service(COMMAND_SERVICE, "reply", &reply_input(-100, 65, "hi"))
@@ -6992,7 +9363,7 @@ mod tests {
         let Gate::Command(meta) = rt.gate_command(&mut update) else {
             panic!("自己发的 .help 应该放行");
         };
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
 
         let reply = rt
             .call_service(COMMAND_SERVICE, "reply", &reply_input(7, 62, "hi"))
@@ -7019,7 +9390,7 @@ mod tests {
         let Gate::Command(meta) = rt.gate_command(&mut other) else {
             panic!("白名单里的 .help 应该放行");
         };
-        rt.remember_command(meta);
+        rt.remember_trigger(meta);
         rt.call_service(COMMAND_SERVICE, "reply", &reply_input(7, 51, ".help"))
             .unwrap();
 

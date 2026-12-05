@@ -18,6 +18,7 @@
 //! - **插件回调 panic 不污染框架**：在 [`HostRuntime`] 那层用 `catch_unwind` 接住（回调是 `C-unwind`）。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use fuyubot_event::{Filter, Payload, SubscriptionHandle};
 use fuyubot_middleware::{MiddlewareContext, Stage};
@@ -26,6 +27,7 @@ use serde_json::Value;
 
 use crate::command::Gate;
 use crate::runtime::HostRuntime;
+use crate::trace;
 
 /// 管线只在这一条更新根本没法处理时失败——中间件与监听器的报错都被吞成 warning。
 #[derive(Debug, thiserror::Error)]
@@ -126,8 +128,8 @@ impl UpdatePipeline {
                 }
             },
             Routed::Response(response) => {
-                if self.runtime.trace_updates() {
-                    tracing::trace!(target: "fuyubot::update", "{}", response.payload);
+                if self.runtime.trace_update_enabled() {
+                    tracing::trace!(target: "fuyubot::update", "{}", trace::json(&response.payload));
                 }
                 if let Err(e) = self.deliver_response(&response.payload) {
                     tracing::warn!(target: "fuyubot::pipeline", "投递响应失败（继续）: {e}");
@@ -151,10 +153,10 @@ impl UpdatePipeline {
             return Err(PipelineError::NotObject);
         }
 
-        // `--trace-updates`：在**任何中间件改动之前**打原始 JSON，这就是 TDLib 发来的现场。
+        // TRACE（或兼容开关 `--trace-updates`）：在**任何中间件改动之前**打原始 JSON。
         // 放这里而不是 `dispatch`，是为了让 `--replay` 的离线路径也打得出来。
-        if self.runtime.trace_updates() {
-            tracing::trace!(target: "fuyubot::update", "{payload}");
+        if self.runtime.trace_update_enabled() {
+            tracing::trace!(target: "fuyubot::update", "{}", trace::json(&payload));
         }
 
         // 先刷新宿主缓存：用 TDLib 原始 JSON，中间件改写的版本不污染缓存。
@@ -166,7 +168,7 @@ impl UpdatePipeline {
         let gate = self.runtime.gate_command(&mut payload);
         if let Gate::Command(meta) = gate {
             // 先登记上下文，插件在监听器里就能直接 `command.reply(...)`。
-            self.runtime.remember_command(meta);
+            self.runtime.remember_trigger(meta);
         }
         if gate == Gate::Blocked {
             tracing::trace!(
@@ -210,7 +212,17 @@ impl UpdatePipeline {
                 0
             }
         };
+        // 宿主派发的触发：命中的关键词 / 内联查询。放在常规通道之后——
+        // 先让所有观察者看到原始更新，再把「宿主认定的触发」定向送给归属插件。
+        self.runtime.dispatch_triggers(&payload, gate);
         self.stage(Stage::PostResponse, payload, &mut warnings);
+
+        if self.runtime.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::pipeline",
+                "update {update_type} complete listeners={listeners} warnings={warnings:?}"
+            );
+        }
 
         Ok(UpdateOutcome {
             update_type,
@@ -226,6 +238,24 @@ impl UpdatePipeline {
 
     /// 跑一个阶段，返回可能被中间件改过的 payload。失败只记 warning。
     fn stage(&self, stage: Stage, payload: Value, warnings: &mut Vec<String>) -> Value {
+        let trace = self.runtime.trace_enabled();
+        let update_type = payload
+            .get("@type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let started = Instant::now();
+        let before = trace.then(|| payload.clone());
+        let layers = self.runtime.middleware().names(stage);
+        if trace {
+            tracing::trace!(
+                target: "fuyubot::pipeline",
+                "update {update_type} stage {} begin middleware={layers:?} payload={}",
+                stage.name(),
+                trace::json(&payload)
+            );
+        }
+
         let mut ctx = MiddlewareContext::new(stage, payload);
         if let Err(e) = self.runtime.middleware().run(stage, &mut ctx) {
             warnings.push(format!("{} 阶段失败: {e}", stage.name()));
@@ -233,6 +263,16 @@ impl UpdatePipeline {
                 target: "fuyubot::pipeline",
                 "{} 阶段失败（继续）: {e}",
                 stage.name()
+            );
+        }
+        if trace {
+            let changed = before.as_ref().is_some_and(|before| before != &ctx.payload);
+            tracing::trace!(
+                target: "fuyubot::pipeline",
+                "update {update_type} stage {} end elapsed={:?} changed={changed} payload={}",
+                stage.name(),
+                started.elapsed(),
+                trace::json(&ctx.payload)
             );
         }
         // 失败前已经改掉的内容照样往下传。

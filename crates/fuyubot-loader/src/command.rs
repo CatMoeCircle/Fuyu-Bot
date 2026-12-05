@@ -115,17 +115,10 @@ pub(crate) enum AccountKind {
 }
 
 /// 一条**放行的命令**的上下文：命令回复接口据此决定「发新消息」还是「编辑原消息」。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CommandMeta {
-    pub chat_id: i64,
-    pub message_id: i64,
-    /// 是不是用户账户**自己**发的：是的话，回复应当编辑这条命令消息。
-    pub self_triggered: bool,
-    /// 命令消息的 `ephemeral_message_id`（i32）；普通消息是 `None`。
-    pub ephemeral_message_id: Option<i32>,
-    /// 触发者用户 id（`sender_id.user_id`）；ephemeral 回复的 `receiver_user_id`。
-    pub receiver_user_id: Option<i64>,
-}
+///
+/// 内里就是 [`crate::trigger::TriggerMeta`]——关键词触发用**同一份**结构，
+/// 回复逻辑因此只有一处（AGENTS 约束 67）。
+pub(crate) type CommandMeta = crate::trigger::TriggerMeta;
 
 /// 闸门对一条更新的裁决。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,7 +298,7 @@ pub(crate) fn account_from_config(root: &Value) -> Option<bool> {
 }
 
 /// 消息文本（只认 `messageText`，与 `command_of` 同一条字段路径）。
-fn message_text(message: &Map<String, Value>) -> Option<&str> {
+pub(crate) fn message_text(message: &Map<String, Value>) -> Option<&str> {
     let content = message.get("content")?;
     if content.get("@type")?.as_str()? != "messageText" {
         return None;
@@ -314,7 +307,7 @@ fn message_text(message: &Map<String, Value>) -> Option<&str> {
 }
 
 /// 发送者是不是一个用户；返回用户 id。
-fn sender_user_id(message: &Map<String, Value>) -> Option<i64> {
+pub(crate) fn sender_user_id(message: &Map<String, Value>) -> Option<i64> {
     let sender = message.get("sender_id")?;
     if sender.get("@type")?.as_str()? != "messageSenderUser" {
         return None;
@@ -362,11 +355,6 @@ fn command_name(text: &str, start: usize, prefix_len: usize) -> Option<String> {
     } else {
         Some(name.to_ascii_lowercase())
     }
-}
-
-/// 这段文本看起来是不是命令（与闸门同一套判定）。命令回复接口用它决定要不要记指纹。
-pub(crate) fn looks_like_command(text: &str, prefixes: &[char]) -> bool {
-    command_at(text, prefixes).is_some()
 }
 
 /// 对一条更新执行闸门。只可能处理 `updateNewMessage`，其它类型原样放行。
@@ -487,6 +475,7 @@ pub(crate) fn gate(
         rewrite(message, start, prefix_len, is_outgoing);
     }
     Gate::Command(CommandMeta {
+        kind: crate::trigger::TriggerKind::Command,
         chat_id,
         message_id,
         self_triggered,

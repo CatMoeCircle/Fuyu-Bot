@@ -350,6 +350,31 @@ impl Cache {
         .map(is_admin_member)
     }
 
+    /// 关键词闸门用：某个用户是不是机器人（`user.type.@type == "userTypeBot"`）。
+    ///
+    /// 只读缓存、**绝不等待 TDLib**：缓存里没有（或缓存被关掉）就是 `false`——
+    /// 「不知道」不许当成 bot，否则正常用户的触发会被静默吞掉。
+    /// bot 身份不会随时间变化，所以和 [`Self::chat_kind`] 一样不带 TTL。
+    pub fn is_bot_user(&self, user_id: i64) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let key = CacheKind::User.key(user_id, None);
+        let mut inner = self.lock();
+        inner.tick += 1;
+        let tick = inner.tick;
+        let Some(entry) = inner.entries.get_mut(&key) else {
+            return false;
+        };
+        entry.last_used = tick;
+        entry
+            .value
+            .get("type")
+            .and_then(|kind| kind.get("@type"))
+            .and_then(Value::as_str)
+            == Some("userTypeBot")
+    }
+
     /// `updateChatFolders` 的快照；`None` = 还没收到过。
     pub fn chat_folders(&self) -> Option<Value> {
         if !self.enabled() {

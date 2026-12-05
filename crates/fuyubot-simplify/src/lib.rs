@@ -148,8 +148,19 @@ pub enum SimplifyError {
     #[error("等了 {0} ms 没等到结果，已尝试撤回未发出的消息")]
     Timeout(u64),
     /// 命令回复接口拒绝了这次回复（入参不对 / 宿主没装服务）。
+    ///
+    /// 只留给命令那条回复：宿主回的 JSON 解不出来时用它，文案与旧版一致。
+    /// 关键词回复与关键词表的调用一律用 [`SimplifyError::Service`]。
     #[error("命令回复失败：{0}")]
     CommandReply(String),
+    /// 宿主 service 拒绝了这次调用（返回 `{"error":"…"}`），或回的根本不是 JSON。
+    ///
+    /// 关键词那几条便捷函数（[`register_keyword`] / [`unregister_keyword`] /
+    /// [`list_keywords`] / [`match_keywords`]）被拒时就是它；`{0}` 里写的是宿主
+    /// 那句原因（或缺字段 / 解 JSON 失败的具体原因）——**说清楚为什么**，
+    /// 别只回一句笼统的「调用失败」。
+    #[error("service 调用失败：{0}")]
+    Service(String),
 }
 
 type Result<T> = std::result::Result<T, SimplifyError>;
@@ -2069,25 +2080,15 @@ impl Command {
     ///
     /// ⚠️ **阻塞**当前线程。命令回调跑在接收循环线程上，回调里请用 [`Self::reply_then`]。
     pub fn reply(&self, host: HostApi, params: &SendMessageParams) -> Result<Value> {
-        let simplify = Simplify::new(host);
-        let payload = send_params(self.chat_id, params, &|text: &Text| {
-            simplify.formatted(text)
-        });
-        let input = json!({
-            "chat_id": self.chat_id,
-            "message_id": self.message_id,
-            "ephemeral_message_id": self.ephemeral_message_id,
-            "receiver_user_id": self.sender_user_id,
-            "timeout_ms": params.timeout_ms,
-            "payload": payload,
-        });
-        let raw = host.call_service(COMMAND_SERVICE, "reply", &input.to_string())?;
-        let value: Value = serde_json::from_str(&raw)
-            .map_err(|e| SimplifyError::CommandReply(format!("接口返回的不是 JSON: {e}")))?;
-        if value.get("@type").and_then(Value::as_str) == Some("error") {
-            return Err(as_tdlib_error(&value));
-        }
-        Ok(value)
+        trigger_reply(
+            host,
+            COMMAND_SERVICE,
+            self.chat_id,
+            self.message_id,
+            self.ephemeral_message_id,
+            self.sender_user_id,
+            params,
+        )
     }
 
     /// [`reply`](Self::reply) 的异步版：结果（`Ok(最终 Message)` / `Err(…)`）从另一个
@@ -2104,6 +2105,70 @@ impl Command {
         let params = params.clone();
         spawn_then(move || command.reply(host, &params), on_done)
     }
+}
+
+/// 命令 / 关键词共用的回复：把 [`SendMessageParams`] 拼成宿主那套入参，
+/// 调 `service` 的 `reply` 方法，由宿主决定「发新消息」还是「编辑原触发消息」。
+///
+/// 两个入口（[`Command::reply`] 与 [`Keyword::reply`]）只差 `service` 的名字，
+/// 行为必须始终一致——所以收敛在这一个函数里，改一边就是改两边。
+///
+/// 入参字段名是契约：`chat_id` / `message_id` / `ephemeral_message_id` /
+/// `receiver_user_id` / `timeout_ms` / `payload`。宿主侧
+/// （`HostRuntime::trigger_reply`）读完这几个键，再按同一条规则决定
+/// `sendMessage` + `reply_to` / `editMessageText` / `sendEphemeralMessage`。
+fn trigger_reply(
+    host: HostApi,
+    service: &str,
+    chat_id: i64,
+    message_id: i64,
+    ephemeral_message_id: Option<i32>,
+    sender_user_id: Option<i64>,
+    params: &SendMessageParams,
+) -> Result<Value> {
+    let simplify = Simplify::new(host);
+    let payload = send_params(chat_id, params, &|text: &Text| simplify.formatted(text));
+    let input = json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "ephemeral_message_id": ephemeral_message_id,
+        "receiver_user_id": sender_user_id,
+        "timeout_ms": params.timeout_ms,
+        "payload": payload,
+    });
+    let raw = host.call_service(service, "reply", &input.to_string())?;
+    let value: Value = serde_json::from_str(&raw).map_err(|error| {
+        // 命令那条沿用原来的变体与文案（老插件的错误处理可能按它认）；
+        // 关键词是新增入口，用中性的 `Service`，把**哪个 service** 写进消息里。
+        if service == COMMAND_SERVICE {
+            SimplifyError::CommandReply(format!("接口返回的不是 JSON: {error}"))
+        } else {
+            SimplifyError::Service(format!("{service}.reply 返回的不是 JSON: {error}"))
+        }
+    })?;
+    if value.get("@type").and_then(Value::as_str) == Some("error") {
+        return Err(as_tdlib_error(&value));
+    }
+    Ok(value)
+}
+
+/// 从 `Message` 里取 `(ephemeral_message_id, sender_user_id)`：命令与关键词共用。
+///
+/// `ephemeral_message_id` 只认正数（0 / 缺字段都是「普通消息」）；发送者只认
+/// `messageSenderUser`——群里的匿名管理员是 `messageSenderChat`，那时没有 user id，
+/// ephemeral 回复也就不知道发给谁。
+fn message_meta(message: &Value) -> (Option<i32>, Option<i64>) {
+    let ephemeral_message_id = message
+        .get("ephemeral_message_id")
+        .and_then(Value::as_i64)
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|id| *id > 0);
+    let sender_user_id = message
+        .get("sender_id")
+        .filter(|sender| sender.get("@type").and_then(Value::as_str) == Some("messageSenderUser"))
+        .and_then(|sender| sender.get("user_id"))
+        .and_then(Value::as_i64);
+    (ephemeral_message_id, sender_user_id)
 }
 
 /// 从 `updateNewMessage` 的负载里认出一条命令；不是命令就 `None`。
@@ -2140,16 +2205,7 @@ pub fn command_of(update: &Value) -> Option<Command> {
     if name.is_empty() {
         return None;
     }
-    let ephemeral_message_id = message
-        .get("ephemeral_message_id")
-        .and_then(Value::as_i64)
-        .and_then(|id| i32::try_from(id).ok())
-        .filter(|id| *id > 0);
-    let sender_user_id = message
-        .get("sender_id")
-        .filter(|sender| sender.get("@type").and_then(Value::as_str) == Some("messageSenderUser"))
-        .and_then(|sender| sender.get("user_id"))
-        .and_then(Value::as_i64);
+    let (ephemeral_message_id, sender_user_id) = message_meta(message);
     Some(Command {
         chat_id: message.get("chat_id")?.as_i64()?,
         message_id: message.get("id")?.as_i64()?,
@@ -2266,6 +2322,764 @@ extern "C-unwind" fn command_trampoline(user_data: *mut c_void, payload: *const 
         (state.handler)(&command);
     }
     0
+}
+
+// ── 关键词回复（插件侧）──────────────────────────────────────────
+//
+// 与命令是**同一个模型的两种触发**：命令认 `/cmd` 词头，关键词认文本匹配。
+// 白名单 / `role`（user / chat_admin / admin / owner）/ `scopes`（private / group /
+// channel）与主人、管理员那一套**完全共用** `[command]` 与 `[roles]` 配置——
+// 插件不该、也不需要自己再判一遍权限：能不能收到这条事件由宿主闸门判。
+//
+// 区别在派发方式：命令是「每条命令消息都过一遍插件」（[`on_command`]，插件自己用
+// [`Command::is`] 挑）；关键词是**推送**，宿主匹配到之后只把命中的那条推给
+// **登记它的**插件（[`KEYWORD_EVENT`]），别人的关键词不会打扰你。
+
+/// 宿主预置的「关键词回复」service。方法 `reply`，入参与 [`Command::reply`] 那条
+/// **完全一致**（宿主侧两个 service 是同一份实现），只是触发来自关键词表。
+///
+/// 插件侧用 [`Keyword::reply`] / [`Keyword::reply_then`]，不必自己拼 `sendMessage`。
+pub const KEYWORD_SERVICE: &str = "fuyubot.host.keyword";
+
+/// 宿主预置的「关键词表」service：登记 / 注销 / 查表 / 试匹配。
+///
+/// 方法 `register` / `unregister` / `list` / `match`——对应 [`register_keyword`] /
+/// [`unregister_keyword`] / [`list_keywords`] / [`match_keywords`] 四个便捷函数。
+/// 归属（哪条关键词属于哪个插件）由宿主按调用者判定，入参里没有 `plugin` 可伪造：
+/// 同一个关键词（`match` + 关键词 + 大小写规则拼出的 id）只允许原 owner 更新。
+pub const KEYWORDS_SERVICE: &str = "fuyubot.host.keywords";
+
+/// 关键词命中事件的类型名。
+///
+/// 宿主发一条 `keyword` 事件给**登记这条关键词的**插件，负载是**原始
+/// `updateNewMessage` 原样 + 顶层 `keyword` 字段**（命中的登记项，形状见
+/// [`list_keywords`] 的返回条目）。与 `"update"` / `"updateNewMessage"` 那种
+/// TDLib 通道不同，这个类型名是宿主自己的分发标签。
+///
+/// **机器人发的消息不会派发**：发送者在宿主缓存里是 `userTypeBot` 就直接跳过
+/// （缓存里没有就按不是 bot 放行）——两个 bot 互相命中对方的输出会无限自激。
+pub const KEYWORD_EVENT: &str = "keyword";
+
+/// 一条命中的关键词触发（[`KEYWORD_EVENT`] 的负载解出来的东西）。
+///
+/// 前几个字段与 [`Command`] 对齐（同样的 ephemeral / 发送者语义），另多三样：
+/// `text`（整条消息文本）、`keyword`（命中的关键词原文）、`entry`（宿主原样带来的
+/// 登记项 JSON：`{id, keyword, match, case_sensitive, description, role, scopes,
+/// hidden, priority, plugin?}`）——想按 `description` / `priority` 分流就直接读它。
+///
+/// ⚠️ 与命令共用同一套白名单 / 角色 / 会话规则：能收到这条事件，说明宿主闸门已经
+/// 放行过（`[command].whitelist*`、`[roles]`、条目自己的 `role` / `scopes`）。
+/// user 账户**自己发的**消息命中关键词同样会推过来——回复会就地编辑那条消息。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keyword {
+    pub chat_id: i64,
+    pub message_id: i64,
+    /// `ephemeral_message_id`（TDLib `Message.ephemeral_message_id`，i32）；普通消息是 `None`。
+    pub ephemeral_message_id: Option<i32>,
+    /// 发消息的用户 id（`sender_id.user_id`）；ephemeral 回复的 `receiver_user_id` 用它。
+    pub sender_user_id: Option<i64>,
+    /// 整条消息文本（关键词匹配就是拿它比的）。
+    pub text: String,
+    /// 命中的关键词原文（保留登记时的大小写，显示用）。
+    pub keyword: String,
+    /// 命中的登记项，**原样**（宿主 `KeywordEntry::to_json` 的形状）。
+    pub entry: Value,
+}
+
+impl Keyword {
+    /// 回复这条触发的消息，由宿主决定「发新消息」还是「编辑原消息」。
+    ///
+    /// 语义与 [`Command::reply`] **完全一致**（同一个宿主实现）：bot 账户 / user 账户
+    /// 白名单用户触发的 → 发新消息 + `reply_to`；user 账户自己触发的 → 编辑原消息。
+    /// 入参一样是 [`SendMessageParams`]；返回 TDLib 的最终 `Message`。
+    ///
+    /// ⚠️ **阻塞**当前线程（等 TDLib 的最终结局）。事件回调跑在接收循环线程上，
+    /// 回调里请用 [`Self::reply_then`]——与命令回调同一条规矩。
+    pub fn reply(&self, host: HostApi, params: &SendMessageParams) -> Result<Value> {
+        trigger_reply(
+            host,
+            KEYWORD_SERVICE,
+            self.chat_id,
+            self.message_id,
+            self.ephemeral_message_id,
+            self.sender_user_id,
+            params,
+        )
+    }
+
+    /// [`reply`](Self::reply) 的异步版：结局（`Ok(最终 Message)` / `Err(…)`）从另一个
+    /// 线程交给 `on_done`。关键词回调里**必须**用这个，否则会卡死接收循环。
+    ///
+    /// 返回的句柄要收好：插件卸载前 `stop()` 里 join 掉（与 [`Command::reply_then`] 一样）。
+    pub fn reply_then(
+        &self,
+        host: HostApi,
+        params: &SendMessageParams,
+        on_done: impl FnOnce(Result<Value>) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let keyword = self.clone();
+        let params = params.clone();
+        spawn_then(move || keyword.reply(host, &params), on_done)
+    }
+}
+
+/// 从一条 `keyword` 事件里解出命中；不是（或残缺）就 `None`。
+///
+/// 字段路径照真 `td_api.tl`：`updateNewMessage.message` → `content:messageText` →
+/// `text:formattedText` → `text:string`；命中的登记项在**负载顶层**的 `keyword`
+/// （宿主 `event_payload` 塞的，与消息内容无关）。缺 `keyword` 字段说明这条不是
+/// 关键词事件（比如普通 `updateNewMessage`），按「不认」处理。
+///
+/// 与 [`command_of`] 的两处刻意不同：
+/// - **不跳过** `is_outgoing`：user 账户自己发的消息命中关键词也要处理，
+///   否则「编辑自己那条消息」那半截功能就没了；
+/// - **不做点名过滤**：关键词是宿主按归属推过来的，收到就是自己的。
+pub fn keyword_of(payload: &Value) -> Option<Keyword> {
+    let message = payload.get("message")?;
+    let content = message.get("content")?;
+    if content.get("@type").and_then(Value::as_str) != Some("messageText") {
+        return None;
+    }
+    let text = content.get("text")?.get("text")?.as_str()?;
+    // 登记项在**负载顶层**，不在 message 里——宿主是往原始更新上挂一个字段。
+    let entry = payload.get("keyword")?.clone();
+    let keyword = entry.get("keyword")?.as_str()?.to_owned();
+    let (ephemeral_message_id, sender_user_id) = message_meta(message);
+    Some(Keyword {
+        chat_id: message.get("chat_id")?.as_i64()?,
+        message_id: message.get("id")?.as_i64()?,
+        ephemeral_message_id,
+        sender_user_id,
+        text: text.to_owned(),
+        keyword,
+        entry,
+    })
+}
+
+/// 一个活着的「关键词订阅」：**drop 就是退订**（与 [`CommandSubscription`] 同一套）。
+///
+/// 回调闭包由它自己持有——递给 ABI 的 `user_data` 指的就是这里那个 Box，
+/// 退订之后一起释放。
+pub struct KeywordSubscription {
+    host: HostApi,
+    handle: SubscriptionHandle,
+    /// 只负责**持有**回调；退订之前它的地址必须稳定。
+    _handler: Box<KeywordHandler>,
+}
+
+impl Drop for KeywordSubscription {
+    fn drop(&mut self) {
+        if self.handle.is_valid() {
+            self.host.off(self.handle);
+        }
+    }
+}
+
+/// `on_keyword` 递给 C 回调的那份状态：插件自己的处理函数。
+struct KeywordHandler {
+    handler: Box<dyn Fn(&Keyword) + Send + Sync>,
+}
+
+/// 订阅 [`KEYWORD_EVENT`]，把命中的关键词交给 `handler`。
+///
+/// 宿主的派发是**定向**的（`emit_scoped`）：只有登记这条关键词的插件收得到，
+/// 所以这里没有 [`on_command`] 那种「点名过滤」——收到就是自己的。判定「该不该推」
+/// 的闸门在宿主，规则与命令完全相同（白名单 / 角色 / 会话）。
+///
+/// 插件在自己的 `start` 里调一次，把返回的守卫**存进插件状态**（drop 就退订）。
+/// 宿主拒绝订阅时返回 `None`。
+pub fn on_keyword(
+    host: HostApi,
+    handler: impl Fn(&Keyword) + Send + Sync + 'static,
+) -> Option<KeywordSubscription> {
+    let mut owned: Box<KeywordHandler> = Box::new(KeywordHandler {
+        handler: Box::new(handler),
+    });
+    // 递给 ABI 的是这个 Box 的地址：它活着，指针就稳定。
+    let user_data = (&raw mut *owned).cast::<c_void>();
+    let handle = host.on(KEYWORD_EVENT, None, keyword_trampoline, user_data);
+    handle.is_valid().then_some(KeywordSubscription {
+        host,
+        handle,
+        _handler: owned,
+    })
+}
+
+/// 关键词订阅的 C 回调：把负载解成 [`Keyword`]，再交给闭包。
+extern "C-unwind" fn keyword_trampoline(user_data: *mut c_void, payload: *const c_char) -> i32 {
+    if user_data.is_null() || payload.is_null() {
+        return -1;
+    }
+    // SAFETY: `user_data` 是 `on_keyword` 里那个 Box，订阅活多久它就活多久。
+    let state = unsafe { &*(user_data as *const KeywordHandler) };
+    // SAFETY: 宿主保证 `payload` 是 NUL 结尾的临时字符串。
+    let text = unsafe { CStr::from_ptr(payload) }.to_string_lossy();
+    let Ok(update) = serde_json::from_str::<Value>(&text) else {
+        return 0;
+    };
+    if let Some(keyword) = keyword_of(&update) {
+        (state.handler)(&keyword);
+    }
+    0
+}
+
+/// 经 [`KEYWORDS_SERVICE`] 调一个方法并解开返回。
+///
+/// 宿主约定：成功回该方法的 JSON（`register` 是对象、`list` / `match` 是数组），
+/// 失败回 `{"error":"…"}`。后者转成 [`SimplifyError::Service`]——**别把宿主那句
+/// 中文原因丢掉**，插件作者就是靠它知道自己哪儿填错了。
+fn call_keywords(host: &HostApi, method: &str, input: &Value) -> Result<Value> {
+    let raw = host.call_service(KEYWORDS_SERVICE, method, &input.to_string())?;
+    let value: Value = serde_json::from_str(&raw).map_err(|error| {
+        SimplifyError::Service(format!(
+            "{KEYWORDS_SERVICE}.{method} 返回的不是 JSON: {error}"
+        ))
+    })?;
+    if let Some(error) = value.get("error") {
+        let message = match error {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        return Err(SimplifyError::Service(format!("{method}: {message}")));
+    }
+    Ok(value)
+}
+
+/// 登记一条关键词（[`KEYWORDS_SERVICE`] 的 `register`）。
+///
+/// `spec` 形状：`{keyword, match?, case_sensitive?, description?, role?, scopes?,
+/// hidden?, priority?}`——`keyword` 必填，其余可选。`match` 是 `exact`（默认）/
+/// `contains` / `prefix` / `suffix` / `glob`；`role` / `scopes` 与命令能力表同一套。
+/// 归属由宿主按调用者判定（插件伪造不了）；同一个 `id`（`match` + 关键词 + 大小写
+/// 规则）只能由原登记方更新，别人来登记会被拒。
+///
+/// 返回宿主原样给的 `{ok, id, keyword, plugin?}`；被拒时是
+/// [`SimplifyError::Service`]（里面是宿主那句原因）。
+pub fn register_keyword(host: &HostApi, spec: &Value) -> Result<Value> {
+    call_keywords(host, "register", spec)
+}
+
+/// 注销一条关键词（`unregister`）。
+///
+/// `spec` 给 `{id}`，或 `{keyword, match?, case_sensitive?}`（后者拼成同一个 `id`）。
+/// 插件只能注销自己的；宿主自己（owner 0）例外。
+pub fn unregister_keyword(host: &HostApi, spec: &Value) -> Result<Value> {
+    call_keywords(host, "unregister", spec)
+}
+
+/// 列出**全部**登记的关键词（`list`，无参），返回数组。
+///
+/// 每条形状同 [`Keyword::entry`]。读的是全表、不只自己那几条——`/help` 这类
+/// 展示要用到。
+pub fn list_keywords(host: &HostApi) -> Result<Value> {
+    call_keywords(host, "list", &json!({}))
+}
+
+/// 试匹配一段文本（`match`，入参 `{text}`），返回命中的条目数组。
+///
+/// 纯内存查表、不碰 TDLib：宿主按 `priority` 大的在前、同分按 `id` 升序给。
+/// 想「这条消息会触发哪些关键词」时用它；正常运行时**不用**自己扫消息——
+/// 宿主命中后会把 [`KEYWORD_EVENT`] 推过来。
+pub fn match_keywords(host: &HostApi, text: &str) -> Result<Value> {
+    call_keywords(host, "match", &json!({ "text": text }))
+}
+
+// ── 内联消息（inline mode） ──────────────────────────────────────────
+//
+// TDLib 的内联模式是**双向**的：用户在一次查询里等结果（`answerInlineQuery`），
+// 选中之后那条消息还活着（`inline_message_id` 还能继续编辑、上面的按钮还能回调）。
+// 这一节把三段都包成插件友好的形状，三件事都经宿主（`fuyubot.host.inline`）：
+//
+// 1. [`on_inline_query`] 收查询 → [`InlineQuery::answer`] 交结果；
+// 2. [`on_inline_chosen`] 知道用户选了哪条（`result_id`）；
+// 3. [`on_inline_callback`] 收内联消息上按钮的回调 → [`InlineCallbackQuery::answer`]。
+//
+// 归属与「先答先赢」由宿主判：插件在 `start()` 里 `register_inline` 登记一条处理器
+// （可选 `pattern` 认领前缀），再订阅对应事件即可。内联模式只有 **bot** 能用
+// （BotFather 里要开 `is_inline`），user 账户收不到 `updateNewInlineQuery`。
+
+/// 宿主预置的「内联消息」service。
+///
+/// 方法 `register` / `unregister` / `list` / `answer` / `edit`，分别对应
+/// [`register_inline`] / [`unregister_inline`] / [`list_inline`] /
+/// [`InlineQuery::answer`] / [`edit_inline_message`]。
+pub const INLINE_SERVICE: &str = "fuyubot.host.inline";
+
+/// 内联查询事件的类型名（宿主派发 `updateNewInlineQuery` 时用）。
+///
+/// 负载 = **原始更新原样 + 顶层 `handler` 字段**（认领它的处理器登记项）。
+/// 只发给认领这条查询的插件（宿主 `emit_scoped`）。
+pub const INLINE_QUERY_EVENT: &str = "inlineQuery";
+
+/// 内联结果被选中的事件类型名（`updateNewChosenInlineResult`）。
+///
+/// 按 `result_id` 路由回回答它的插件；查不到归属（插件重启过）时**全局**发。
+pub const INLINE_CHOSEN_EVENT: &str = "inlineChosenResult";
+
+/// 内联消息上按钮回调的事件类型名（`updateNewInlineCallbackQuery`）。
+///
+/// 按 `inline_message_id` 路由回发它的插件；查不到归属时**全局**发。
+pub const INLINE_CALLBACK_EVENT: &str = "inlineCallbackQuery";
+
+/// 一条内联查询（[`INLINE_QUERY_EVENT`] 的负载）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineQuery {
+    /// 查询 id：回答时原样带回去（[`InlineQuery::answer`] 已经替你带上）。
+    pub inline_query_id: i64,
+    /// 发起查询的用户 id。
+    pub sender_user_id: Option<i64>,
+    /// 用户输入的那段文本（不含 `@bot`）。
+    pub query: String,
+    /// 翻页偏移：宿主原样带过来，回答时按需回填 `next_offset`。
+    pub offset: String,
+    /// 认领它的处理器登记项（`{id, description, match, case_sensitive, pattern?, plugin?}`）。
+    pub handler: Value,
+    /// 这个插件**全部**命中这条查询的处理器（它登记了多条又都认领时）。
+    ///
+    /// 一条查询一个插件只能答一次：多个处理器的结果要自己合并（否则第二次 `answer`
+    /// 会被宿主按「已经回答过了」拒绝）。
+    pub handlers: Vec<Value>,
+}
+
+/// 从一个 `inlineQuery` 事件负载里解出查询；不是（或残缺）就 `None`。
+pub fn inline_query_of(payload: &Value) -> Option<InlineQuery> {
+    if payload.get("@type").and_then(Value::as_str) != Some("updateNewInlineQuery") {
+        return None;
+    }
+    Some(InlineQuery {
+        inline_query_id: payload.get("id")?.as_i64()?,
+        sender_user_id: payload.get("sender_user_id").and_then(Value::as_i64),
+        query: payload
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        offset: payload
+            .get("offset")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        handler: payload.get("handler").cloned().unwrap_or(Value::Null),
+        handlers: payload
+            .get("handlers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
+
+/// 回一条内联查询的选项（缺省全关：不缓存、不分页、不带按钮）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineAnswerOptions {
+    /// 客户端缓存秒数（`0` = 不缓存）。同一查询重复问会重新派给你。
+    pub cache_time: i64,
+    /// 下一页的偏移（空串 = 没有下一页）。配合 [`InlineQuery::offset`] 做翻页。
+    pub next_offset: String,
+    /// `true` = 结果只对发起查询的人可见（`is_personal`）。
+    pub is_personal: bool,
+    /// 结果上方的按钮（`inlineQueryResultsButton`）；`Value::Null` = 不带。
+    pub button: Value,
+}
+
+impl Default for InlineAnswerOptions {
+    fn default() -> Self {
+        Self {
+            cache_time: 0,
+            next_offset: String::new(),
+            is_personal: false,
+            button: Value::Null,
+        }
+    }
+}
+
+impl InlineQuery {
+    /// 把结果交回去（宿主发 `answerInlineQuery`）。
+    ///
+    /// `results` 是 `inputInlineQueryResult*` 的 JSON 数组——用 [`inline_article`] /
+    /// [`inline_article_with_content`] 构造最常见的「文章 / 文本」两种，其余类型自己拼
+    /// 也行（形状以 `td_api.tl` 为准）。
+    ///
+    /// 每一条结果都必须有**非空字符串 `id`**：它就是选中回调里那个 `result_id`，
+    /// 宿主靠它把事件路由回来，空串当场拒绝。
+    ///
+    /// **多插件会合并**：一条查询派给了几个插件，宿主就等几家都回答（或到
+    /// `[inline].timeout_ms` 的期限）再把结果按**派发顺序**拼成一条 `answerInlineQuery`
+    /// 发出去——TDLib 一次查询只认一次回答，先答先赢会把慢插件的结果丢掉。
+    /// 合并时 `cache_time` 取各家最小、`next_offset` 取派发顺序第一个非空、
+    /// `is_personal` 任一为真即为真、`button` 取第一个非空。
+    ///
+    /// 返回三种：
+    /// - `{"ok":true,"sent":true}` —— 你是最后一个，结果已经合并发出；
+    /// - `{"ok":true,"pending":true,"remaining":n,"waiting_for":[…]}` —— 收下了，还在等别人；
+    /// - 错误（[`SimplifyError::Service`]）—— 窗口已关（发晚了）／没派给你／你答过了。
+    ///
+    /// **不等** TDLib 的响应（`answerInlineQuery` 只回 `Ok`，等它没意义）。
+    pub fn answer(
+        &self,
+        host: HostApi,
+        results: Vec<Value>,
+        options: &InlineAnswerOptions,
+    ) -> Result<Value> {
+        let mut input = json!({
+            "inline_query_id": self.inline_query_id,
+            "results": results,
+            "cache_time": options.cache_time,
+            "next_offset": options.next_offset,
+            "is_personal": options.is_personal,
+        });
+        if !options.button.is_null() {
+            input["button"] = options.button.clone();
+        }
+        call_inline(&host, "answer", &input)
+    }
+
+    /// [`answer`](Self::answer) 的异步版。
+    pub fn answer_then(
+        &self,
+        host: HostApi,
+        results: Vec<Value>,
+        options: &InlineAnswerOptions,
+        on_done: impl FnOnce(Result<Value>) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let query = self.clone();
+        let options = options.clone();
+        spawn_then(move || query.answer(host, results, &options), on_done)
+    }
+}
+
+/// 构造一条「文章 + 文本」内联结果（最常用的一种）。
+///
+/// `text` 走 [`Simplify::formatted`]（Markdown / HTML → `formattedText`），
+/// 与 `send_message` 完全同一条文本链路。`description` 可以给空串。
+pub fn inline_article(
+    host: HostApi,
+    id: &str,
+    title: &str,
+    description: &str,
+    text: &Text,
+) -> Value {
+    let content = json!({
+        "@type": "inputMessageText",
+        "text": Simplify::new(host).formatted(text),
+    });
+    inline_article_with_content(id, title, description, content)
+}
+
+/// 构造一条「文章 + 任意 `InputMessageContent`」内联结果。
+///
+/// `content` 必须是 `inputMessageText` / `inputMessagePhoto` /
+/// `inputMessageInvoice` / `inputMessageLocation` … 里 TDLib 允许进内联结果的那几种
+/// （以 `td_api.tl` 为准）。
+pub fn inline_article_with_content(
+    id: &str,
+    title: &str,
+    description: &str,
+    content: Value,
+) -> Value {
+    json!({
+        "@type": "inputInlineQueryResultArticle",
+        "id": id,
+        "url": "",
+        "title": title,
+        "description": description,
+        "thumbnail_url": "",
+        "thumbnail_width": 0,
+        "thumbnail_height": 0,
+        "reply_markup": Value::Null,
+        "input_message_content": content,
+    })
+}
+
+/// 用户选中了一条内联结果（[`INLINE_CHOSEN_EVENT`] 的负载）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineChosenResult {
+    pub sender_user_id: Option<i64>,
+    /// 用户当时输入的查询文本。
+    pub query: String,
+    /// 被选中的结果 id（就是 [`inline_article`] 里那个 `id`）。
+    pub result_id: String,
+    /// 发出去的那条内联消息 id；**空串** = 客户端还没回填（之后才出现）。
+    /// 编辑那条消息要用它（[`edit_inline_message`]）。
+    pub inline_message_id: String,
+}
+
+/// 从 `inlineChosenResult` 事件负载里解出选中结果。
+pub fn inline_chosen_of(payload: &Value) -> Option<InlineChosenResult> {
+    if payload.get("@type").and_then(Value::as_str) != Some("updateNewChosenInlineResult") {
+        return None;
+    }
+    Some(InlineChosenResult {
+        sender_user_id: payload.get("sender_user_id").and_then(Value::as_i64),
+        query: payload
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        result_id: payload
+            .get("result_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        inline_message_id: payload
+            .get("inline_message_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+/// 内联消息上的按钮回调（[`INLINE_CALLBACK_EVENT`] 的负载）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineCallbackQuery {
+    /// 回调 id：回答它用（[`Self::answer`] 已经替你带上）。
+    pub id: i64,
+    pub sender_user_id: Option<i64>,
+    /// 回调来自哪条内联消息（编辑它用同一个 id）。
+    pub inline_message_id: String,
+    pub chat_instance: i64,
+    /// `callbackQueryPayloadData` 之类（原样）。
+    pub payload: Value,
+}
+
+/// 从 `inlineCallbackQuery` 事件负载里解出回调。
+pub fn inline_callback_of(payload: &Value) -> Option<InlineCallbackQuery> {
+    if payload.get("@type").and_then(Value::as_str) != Some("updateNewInlineCallbackQuery") {
+        return None;
+    }
+    Some(InlineCallbackQuery {
+        id: payload.get("id")?.as_i64()?,
+        sender_user_id: payload.get("sender_user_id").and_then(Value::as_i64),
+        inline_message_id: payload
+            .get("inline_message_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        chat_instance: payload
+            .get("chat_instance")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        payload: payload.get("payload").cloned().unwrap_or(Value::Null),
+    })
+}
+
+impl InlineCallbackQuery {
+    /// 回一条内联按钮回调（不回客户端会一直转圈）。
+    ///
+    /// `text` 是给用户看的提示（`None` = 不提示）；`show_alert = true`
+    /// 会弹成对话框。与 [`Simplify::answer_callback_query`] 同一个宿主调用，
+    /// 只是不用自己记 `id`。
+    ///
+    /// ⚠️ **阻塞**等响应；回调里请用 [`Self::answer_then`]。
+    pub fn answer(&self, host: HostApi, text: Option<&str>, show_alert: bool) -> Result<()> {
+        Simplify::new(host).answer_callback_query(self.id, text, show_alert, DEFAULT_TIMEOUT_MS)
+    }
+
+    /// [`answer`](Self::answer) 的异步版。
+    pub fn answer_then(
+        &self,
+        host: HostApi,
+        text: Option<&str>,
+        show_alert: bool,
+        on_done: impl FnOnce(Result<()>) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let callback = self.clone();
+        let text = text.map(str::to_owned);
+        spawn_then(
+            move || callback.answer(host, text.as_deref(), show_alert),
+            on_done,
+        )
+    }
+}
+
+/// 一条内联事件订阅：**drop 就是退订**。
+pub struct InlineSubscription {
+    host: HostApi,
+    handle: SubscriptionHandle,
+    /// 只负责**持有**解析器与回调；退订之前它的地址必须稳定。
+    _state: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl Drop for InlineSubscription {
+    fn drop(&mut self) {
+        if self.handle.is_valid() {
+            self.host.off(self.handle);
+        }
+    }
+}
+
+/// 订阅一个宿主事件：先解析成 `T`，再交给回调。
+struct ParsedHandler<T> {
+    parse: fn(&Value) -> Option<T>,
+    handler: Box<dyn Fn(&T) + Send + Sync>,
+}
+
+fn subscribe_parsed<T: 'static>(
+    host: HostApi,
+    event_type: &str,
+    parse: fn(&Value) -> Option<T>,
+    handler: impl Fn(&T) + Send + Sync + 'static,
+) -> Option<InlineSubscription> {
+    let mut state: Box<ParsedHandler<T>> = Box::new(ParsedHandler {
+        parse,
+        handler: Box::new(handler),
+    });
+    // 递给 ABI 的是这个 Box 的地址：它活着，指针就稳定（转成 trait object 也不搬数据）。
+    let user_data = (&raw mut *state).cast::<c_void>();
+    let handle = host.on(event_type, None, parsed_trampoline::<T>, user_data);
+    if !handle.is_valid() {
+        return None;
+    }
+    let state: Box<dyn std::any::Any + Send + Sync> = state;
+    Some(InlineSubscription {
+        host,
+        handle,
+        _state: state,
+    })
+}
+
+/// 内联事件订阅的 C 回调：解析失败（形状不对）静默跳过。
+extern "C-unwind" fn parsed_trampoline<T: 'static>(
+    user_data: *mut c_void,
+    payload: *const c_char,
+) -> i32 {
+    if user_data.is_null() || payload.is_null() {
+        return -1;
+    }
+    // SAFETY: `user_data` 是 `subscribe_parsed` 里那个 Box，订阅活多久它就活多久。
+    let state = unsafe { &*(user_data as *const ParsedHandler<T>) };
+    // SAFETY: 宿主保证 `payload` 是 NUL 结尾的临时字符串。
+    let text = unsafe { CStr::from_ptr(payload) }.to_string_lossy();
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return 0;
+    };
+    if let Some(parsed) = (state.parse)(&value) {
+        (state.handler)(&parsed);
+    }
+    0
+}
+
+/// 订阅内联查询（[`INLINE_QUERY_EVENT`]）。
+///
+/// 插件在 `start()` 里调一次，把返回的守卫存进插件状态（drop 就退订）。
+pub fn on_inline_query(
+    host: HostApi,
+    handler: impl Fn(&InlineQuery) + Send + Sync + 'static,
+) -> Option<InlineSubscription> {
+    subscribe_parsed(host, INLINE_QUERY_EVENT, inline_query_of, handler)
+}
+
+/// 订阅「用户选中了内联结果」（[`INLINE_CHOSEN_EVENT`]）。
+pub fn on_inline_chosen(
+    host: HostApi,
+    handler: impl Fn(&InlineChosenResult) + Send + Sync + 'static,
+) -> Option<InlineSubscription> {
+    subscribe_parsed(host, INLINE_CHOSEN_EVENT, inline_chosen_of, handler)
+}
+
+/// 订阅内联消息上的按钮回调（[`INLINE_CALLBACK_EVENT`]）。
+pub fn on_inline_callback(
+    host: HostApi,
+    handler: impl Fn(&InlineCallbackQuery) + Send + Sync + 'static,
+) -> Option<InlineSubscription> {
+    subscribe_parsed(host, INLINE_CALLBACK_EVENT, inline_callback_of, handler)
+}
+
+/// 经 INLINE_SERVICE（`fuyubot.host.inline`）调一个方法并解开返回。
+fn call_inline(host: &HostApi, method: &str, input: &Value) -> Result<Value> {
+    let raw = host.call_service(INLINE_SERVICE, method, &input.to_string())?;
+    let value: Value = serde_json::from_str(&raw).map_err(|error| {
+        SimplifyError::Service(format!(
+            "{INLINE_SERVICE}.{method} 返回的不是 JSON: {error}"
+        ))
+    })?;
+    // 登记类方法用 {"error":…}，answer / edit 用 TDLib 的 {"@type":"error",…}——
+    // 两种都要转成错误，**别**把宿主那句中文原因丢掉。
+    let failure = value
+        .get("error")
+        .map(|error| match error {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .or_else(|| {
+            (value.get("@type").and_then(Value::as_str) == Some("error")).then(|| {
+                value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("内联消息服务拒绝了这次调用")
+                    .to_owned()
+            })
+        });
+    if let Some(message) = failure {
+        return Err(SimplifyError::Service(format!("{method}: {message}")));
+    }
+    Ok(value)
+}
+
+/// 登记一条内联处理器（`fuyubot.host.inline` 的 `register`）。
+///
+/// `spec` 形状：{id?, description?, pattern?, match?, case_sensitive?}。
+/// `pattern` 缺省 = 认领**全部**查询；给了就按 `match`（exact / contains /
+/// prefix / suffix / glob，默认不区分大小写）筛，所以多个插件可以各领前缀共存。
+/// 归属由宿主按调用者判定；同一个「归属 + id」是覆盖更新。
+///
+/// 返回宿主原样给的 {ok, id, description, match, case_sensitive, pattern?}。
+pub fn register_inline(host: &HostApi, spec: &Value) -> Result<Value> {
+    call_inline(host, "register", spec)
+}
+
+/// 注销一条内联处理器（`unregister`，入参 {id}，只能注销自己的）。
+pub fn unregister_inline(host: &HostApi, spec: &Value) -> Result<Value> {
+    call_inline(host, "unregister", spec)
+}
+
+/// 列出**全部**内联处理器（`list`，无参）。
+pub fn list_inline(host: &HostApi) -> Result<Value> {
+    call_inline(host, "list", &json!({}))
+}
+
+/// 编辑一条**已经发出去**的内联消息（`fuyubot.host.inline` 的 `edit`）。
+///
+/// `payload` 的形状决定方法：带 `input_message_content` 时按内容类型选
+/// `editInlineMessageText` / `editInlineMessageMedia`；只带 `reply_markup`
+/// 时用 `editInlineMessageReplyMarkup`。最常用的是 [`edit_inline_message_text`]。
+///
+/// 返回 {ok, request_id}；归属对不上（这条内联消息不是你的）时是
+/// [`SimplifyError::Service`]。**不等** TDLib 的响应。
+pub fn edit_inline_message(
+    host: &HostApi,
+    inline_message_id: &str,
+    payload: Value,
+) -> Result<Value> {
+    let input = json!({
+        "inline_message_id": inline_message_id,
+        "payload": payload,
+    });
+    call_inline(host, "edit", &input)
+}
+
+/// 改一条内联消息的文本（[`edit_inline_message`] 的常用封装）。
+///
+/// `params.text` 为 `None` 时只改键盘（与 [`EditTextParams`] 的语义一致）；
+/// 文本走 [`Simplify::formatted`]，与 `edit_message_text` 同一条链路。
+pub fn edit_inline_message_text(
+    host: &HostApi,
+    inline_message_id: &str,
+    params: &EditTextParams,
+) -> Result<Value> {
+    let mut payload = Map::new();
+    if let Some(text) = &params.text {
+        payload.insert(
+            "input_message_content".to_owned(),
+            json!({
+                "@type": "inputMessageText",
+                "text": Simplify::new(*host).formatted(text),
+            }),
+        );
+    }
+    if let Some(markup) = reply_markup(&params.reply_markup) {
+        payload.insert("reply_markup".to_owned(), markup);
+    }
+    edit_inline_message(host, inline_message_id, Value::Object(payload))
 }
 
 /// 一次实体解析的结果。
@@ -4886,5 +5700,165 @@ mod tests {
         assert_eq!(base64("foob"), "Zm9vYg==");
         assert_eq!(base64("fooba"), "Zm9vYmE=");
         assert_eq!(base64("foobar"), "Zm9vYmFy");
+    }
+
+    /// 内联三段事件各自都能解成插件友好的形状。
+    #[test]
+    fn inline_events_parse_into_plugin_friendly_shapes() {
+        let query = inline_query_of(&json!({
+            "@type": "updateNewInlineQuery",
+            "id": 7,
+            "sender_user_id": 9,
+            "query": "点歌 晴天",
+            "offset": "next",
+            "handler": {"id": "songs"}
+        }))
+        .expect("inlineQuery 事件要能解出来");
+        assert_eq!(query.inline_query_id, 7);
+        assert_eq!(query.sender_user_id, Some(9));
+        assert_eq!(query.query, "点歌 晴天");
+        assert_eq!(query.offset, "next");
+        assert_eq!(query.handler["id"], json!("songs"));
+        assert!(inline_query_of(&json!({"@type": "updateNewMessage"})).is_none());
+
+        let chosen = inline_chosen_of(&json!({
+            "@type": "updateNewChosenInlineResult",
+            "sender_user_id": 9,
+            "query": "点歌",
+            "result_id": "r1",
+            "inline_message_id": "im-1"
+        }))
+        .expect("选中结果要能解出来");
+        assert_eq!(chosen.result_id, "r1");
+        assert_eq!(chosen.inline_message_id, "im-1");
+
+        let callback = inline_callback_of(&json!({
+            "@type": "updateNewInlineCallbackQuery",
+            "id": 55,
+            "sender_user_id": 9,
+            "inline_message_id": "im-1",
+            "chat_instance": 12,
+            "payload": {"@type": "callbackQueryPayloadData", "data": "z"}
+        }))
+        .expect("内联回调要能解出来");
+        assert_eq!(callback.id, 55);
+        assert_eq!(callback.chat_instance, 12);
+        assert_eq!(callback.payload["data"], json!("z"));
+        assert_eq!(callback.inline_message_id, "im-1");
+    }
+
+    /// 结果构造器拼出来的是真 TDLib 形状（`inputInlineQueryResultArticle`）。
+    #[test]
+    fn inline_article_builds_the_tdlib_shape() {
+        let rt = runtime();
+        let simplify = simplify(&rt);
+        let result = inline_article(
+            simplify.host(),
+            "a1",
+            "晴天",
+            "周杰伦",
+            &Text::plain("晴天"),
+        );
+        assert_eq!(result["@type"], json!("inputInlineQueryResultArticle"));
+        assert_eq!(result["id"], json!("a1"));
+        assert_eq!(result["title"], json!("晴天"));
+        assert_eq!(result["description"], json!("周杰伦"));
+        assert_eq!(
+            result["input_message_content"]["@type"],
+            json!("inputMessageText")
+        );
+        assert_eq!(
+            result["input_message_content"]["text"]["text"],
+            json!("晴天")
+        );
+        assert!(result["reply_markup"].is_null());
+        assert_eq!(result["thumbnail_width"], json!(0));
+    }
+
+    /// 查询派发 → 插件回答：整条链路都经宿主（事件 + `inline.answer` 服务）。
+    #[test]
+    fn inline_queries_reach_the_plugin_and_the_answer_reaches_the_host() {
+        let rt = runtime();
+        let simplify = simplify(&rt);
+        let host = simplify.host();
+        register_inline(
+            &host,
+            &json!({"id": "songs", "pattern": "点歌", "match": "prefix"}),
+        )
+        .expect("登记内联处理器");
+
+        let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&answers);
+        let _subscription = on_inline_query(host, move |query: &InlineQuery| {
+            let results = vec![inline_article(host, "a1", "晴天", "", &Text::plain("晴天"))];
+            let answer = query.answer(host, results, &InlineAnswerOptions::default());
+            sink.lock().unwrap().push(
+                answer
+                    .map(|value| value["ok"].clone())
+                    .map_err(|error| error.to_string()),
+            );
+        })
+        .expect("订阅 inlineQuery");
+
+        let pipeline = fuyubot_loader::UpdatePipeline::new(Arc::clone(&rt));
+        pipeline
+            .process_value(json!({
+                "@type": "updateNewInlineQuery",
+                "id": 31,
+                "sender_user_id": 9,
+                "query": "点歌 晴天",
+                "offset": ""
+            }))
+            .unwrap();
+
+        let answers = answers.lock().unwrap();
+        assert_eq!(answers.len(), 1, "认领的查询要派过来");
+        assert_eq!(answers[0], Ok(json!(true)), "宿主应该收下这次回答");
+
+        let sent = rt.sent_requests();
+        let last = sent.last().expect("宿主应该真的发了 answerInlineQuery");
+        assert_eq!(last.method, "answerInlineQuery");
+        assert_eq!(last.params["inline_query_id"], json!(31));
+        assert_eq!(last.params["results"][0]["id"], json!("a1"));
+        assert_eq!(last.params["cache_time"], json!(0));
+    }
+
+    /// 编辑已经发出去的内联消息：服务挑对方法、把 `inline_message_id` 带过去。
+    #[test]
+    fn inline_message_edits_go_through_the_host_service() {
+        let rt = runtime();
+        let simplify = simplify(&rt);
+        let host = simplify.host();
+        let params = EditTextParams {
+            text: Some(Text::plain("新文本")),
+            ..EditTextParams::default()
+        };
+        let edited = edit_inline_message_text(&host, "im-9", &params).expect("编辑请求要发出去");
+        assert_eq!(edited["ok"], json!(true));
+
+        let sent = rt.sent_requests();
+        let last = sent.last().expect("宿主应该发了 editInlineMessageText");
+        assert_eq!(last.method, "editInlineMessageText");
+        assert_eq!(last.params["inline_message_id"], json!("im-9"));
+        assert_eq!(
+            last.params["input_message_content"]["@type"],
+            json!("inputMessageText")
+        );
+        assert_eq!(
+            last.params["input_message_content"]["text"]["text"],
+            json!("新文本")
+        );
+    }
+
+    /// 两个 crate 各写一份常量，必须逐条对上（否则插件调的是不存在的服务）。
+    #[test]
+    fn keyword_and_inline_constants_match_the_host_contract() {
+        assert_eq!(KEYWORD_SERVICE, fuyubot_loader::KEYWORD_SERVICE);
+        assert_eq!(KEYWORDS_SERVICE, fuyubot_loader::KEYWORD_REGISTRY_SERVICE);
+        assert_eq!(KEYWORD_EVENT, fuyubot_loader::KEYWORD_EVENT);
+        assert_eq!(INLINE_SERVICE, fuyubot_loader::INLINE_SERVICE);
+        assert_eq!(INLINE_QUERY_EVENT, fuyubot_loader::INLINE_QUERY_EVENT);
+        assert_eq!(INLINE_CHOSEN_EVENT, fuyubot_loader::INLINE_CHOSEN_EVENT);
+        assert_eq!(INLINE_CALLBACK_EVENT, fuyubot_loader::INLINE_CALLBACK_EVENT);
     }
 }

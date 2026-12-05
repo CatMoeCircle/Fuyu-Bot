@@ -12,10 +12,14 @@ mod bundle;
 mod cache;
 mod command;
 mod commands;
+mod inline;
+mod keywords;
 mod loader;
 mod pipeline;
 mod runtime;
 mod script;
+mod trace;
+mod trigger;
 
 /// 插件作者写 cdylib 时直接对着 ABI crate 编程。
 pub use fuyubot_abi as abi;
@@ -31,8 +35,9 @@ pub use loader::{
 };
 pub use pipeline::{PipelineError, UpdateOutcome, UpdatePipeline};
 pub use runtime::{
-    COMMAND_SERVICE, DEFAULT_LOG_VERBOSITY, HOST_TOOL_OWNER, HostRuntime, LogLevel,
-    PluginCatalogEntry, RESPONSE_EVENT, SentRequest, TD_FUNCTIONS_TOOL, TdRequestError,
-    UPDATE_EVENT,
+    COMMAND_SERVICE, DEFAULT_LOG_VERBOSITY, HOST_TOOL_OWNER, HostRuntime, INLINE_CALLBACK_EVENT,
+    INLINE_CHOSEN_EVENT, INLINE_QUERY_EVENT, INLINE_SERVICE, KEYWORD_EVENT,
+    KEYWORD_REGISTRY_SERVICE, KEYWORD_SERVICE, LogLevel, PluginCatalogEntry, RESPONSE_EVENT,
+    SentRequest, TD_FUNCTIONS_TOOL, TdRequestError, UPDATE_EVENT,
 };
 pub use script::{SCRIPT_EXTENSIONS, find_script};

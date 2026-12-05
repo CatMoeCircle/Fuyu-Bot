@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use core::ffi::c_char;
 
@@ -130,6 +131,15 @@ impl Drop for LoadedPlugin {
         // `plugin_stop` 里的日志 / `set_config` 仍要认得出是哪个插件：加载作用域
         // 早在 `load` 返回时就弹掉了，这里临时把 owner 压回栈顶。
         let _owner = self._runtime.enter_owner(self.owner);
+        let started = Instant::now();
+        if self._runtime.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "plugin {} stop begin owner={}",
+                self.name,
+                self.owner
+            );
+        }
         if let Some(stop) = self.stop.take() {
             // SAFETY: handle 来自本插件的 plugin_init，且 ABI 版本已经校验过。
             unsafe { stop(self.handle) };
@@ -138,6 +148,15 @@ impl Drop for LoadedPlugin {
         self._runtime.rollback_owner(self.owner);
         // owner → 名字的映射也一并摘掉（插件卸载后不能再以它之名写配置）。
         self._runtime.unregister_owner_name(self.owner);
+        if self._runtime.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "plugin {} stop end owner={} elapsed={:?}",
+                self.name,
+                self.owner,
+                started.elapsed()
+            );
+        }
         // 动态库这时才真正卸载；Go 的 c-shared 除外——卸载它会让进程崩（见类型文档）。
         // 上下文也要一起留给它：goroutine 可能还活着，`host_ctx` 不能悬空。
         if self.go_runtime {
@@ -877,6 +896,14 @@ fn start_library(
     // 规范化成绝对路径：`open_library` 只对绝对路径开 Windows 的
     // `LOAD_WITH_ALTERED_SEARCH_PATH`，插件旁边的兄弟 DLL 靠这个才找得到（约束 30 / 坑 43）。
     let location = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let started = Instant::now();
+    if runtime.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin load begin path={}",
+            location.display()
+        );
+    }
     // SAFETY: 加载动态库就等于执行其中的代码，只加载可信文件。
     let lib = unsafe { fuyubot_tdlib::loader::open_library(&location) }.map_err(|source| {
         LoadError::Library {
@@ -916,6 +943,15 @@ fn start_library(
     let host = runtime.plugin_host(owner);
     // SAFETY: init 是本库的 plugin_init；vtable 在 Box 里，地址稳定。
     let handle = unsafe { init(host.vtable_ptr()) };
+    if runtime.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {} init end owner={owner} abi={} elapsed={:?}",
+            runtime.trace_owner(owner),
+            handle.abi_version,
+            started.elapsed()
+        );
+    }
     if !handle.is_valid() {
         runtime.unregister_owner_name(owner);
         return Err(LoadError::InitFailed {
@@ -936,6 +972,13 @@ fn start_library(
     // 名字必须在 start 之前登记：插件在 `start` 里就可能调 `set_config`，
     // 宿主靠 owner → 名字的映射判定「这是谁的段」。
     let name = plugin_name(&handle, path);
+    if runtime.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {name} identified owner={owner} path={}",
+            location.display()
+        );
+    }
 
     // 目录包的身份校验（AGENTS 约束 59）：自报名非空且不等于清单 id → 硬失败。
     // 还没 `plugin_start`，所以只走 v4 的 `plugin_free_handle` 归还 init 里分配的状态。
@@ -968,6 +1011,13 @@ fn start_library(
     runtime.register_owner_name(owner, &name);
 
     if let Some(start) = start {
+        if runtime.trace_enabled() {
+            tracing::trace!(
+                target: "fuyubot::plugin",
+                "plugin {name} start begin owner={owner} elapsed={:?}",
+                started.elapsed()
+            );
+        }
         // SAFETY: handle 来自本插件的 init；config 在调用期间存活。
         let code = unsafe { start(handle, config.as_ptr()) };
         if code != 0 {
@@ -984,6 +1034,13 @@ fn start_library(
     }
 
     scope.commit();
+    if runtime.trace_enabled() {
+        tracing::trace!(
+            target: "fuyubot::plugin",
+            "plugin {name} ready owner={owner} elapsed={:?}",
+            started.elapsed()
+        );
+    }
     Ok((handle, stop, lib, owner, host))
 }
 
@@ -1292,12 +1349,28 @@ impl DylibPlugin {
             } => {
                 // `plugin_stop` 里的日志 / `set_config` 仍要认得出是哪个插件。
                 let _owner = runtime.enter_owner(owner);
+                let started = Instant::now();
+                if runtime.trace_enabled() {
+                    tracing::trace!(
+                        target: "fuyubot::plugin",
+                        "plugin {} stop begin owner={owner}",
+                        runtime.trace_owner(owner)
+                    );
+                }
                 // 先让插件自己收摊，再撤宿主这侧的注册。
                 if let Some(stop) = stop {
                     // SAFETY: handle 来自本插件的 plugin_init，ABI 版本已校验。
                     unsafe { stop(handle) };
                 }
                 runtime.rollback_owner(owner);
+                if runtime.trace_enabled() {
+                    tracing::trace!(
+                        target: "fuyubot::plugin",
+                        "plugin {} stop end owner={owner} elapsed={:?}",
+                        runtime.trace_owner(owner),
+                        started.elapsed()
+                    );
+                }
                 runtime.unregister_owner_name(owner);
                 // ⚠️ 故意不卸载：见函数文档与 AGENTS 约束 50（Go c-shared 同一条理由）。
                 std::mem::forget(lib);

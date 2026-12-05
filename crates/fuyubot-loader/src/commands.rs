@@ -189,7 +189,7 @@ impl CommandEntry {
 /// 普通命令：私聊 + 群（频道要显式声明——老插件从没在频道里工作过）。
 /// `admin` / `owner` 命令：**只给私聊**，免得在群里把主人命令名泄给所有成员；
 /// 真要在群里用，显式写 `scopes`。
-fn default_scopes(role: CommandRole) -> Vec<CommandScope> {
+pub(crate) fn default_scopes(role: CommandRole) -> Vec<CommandScope> {
     match role {
         CommandRole::Admin | CommandRole::Owner => vec![CommandScope::Private],
         _ => vec![CommandScope::Private, CommandScope::Group],
@@ -333,7 +333,7 @@ fn normalize_name(name: &str) -> String {
 }
 
 /// 显式给了 `scopes` 就必须是非空数组。
-fn parse_scopes(value: &Value) -> Result<Vec<CommandScope>, String> {
+pub(crate) fn parse_scopes(value: &Value) -> Result<Vec<CommandScope>, String> {
     let Some(items) = value.as_array() else {
         return Err("scopes 必须是数组，例如 [\"private\", \"group\"]".to_owned());
     };
