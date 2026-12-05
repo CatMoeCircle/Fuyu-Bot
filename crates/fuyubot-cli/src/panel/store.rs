@@ -8,14 +8,14 @@
 //!
 //! 1. 拉索引、下载 + 校验 + 解压各跑在**独立线程**里，结果经 `std::sync::mpsc` 回投
 //!    （不用 tokio：面板是同步事件循环）；
-//! 2. [`Store::tick`] 每帧只做两件轻活：排空通道、每秒重扫一次已安装目录；
+//! 2. [`Store::tick`] 每帧只做轻活：排空通道、重扫已安装目录、推进版本明细队列；
 //! 3. [`Store::render`] 只读状态，错误原文折行显示在底部状态区，PgUp/PgDn 可滚动。
 //!
 //! 状态机：索引 `Idle → Loading → Ready（或 Error 保留旧索引）`；安装
 //! `Idle → Working（下载 % / 校验 / 解压）→ Done | Error`。同一时刻只允许一个安装任务
 //! （`busy` 闸门），失败也不留半个包（`.staging/<id>/` 一定被清掉）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -31,6 +31,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
+use semver::Version;
 use sha2::{Digest, Sha256};
 
 /// 索引 JSON 的大小上限。schema 2 的轻索引一 KB 一条都不到；8MB 是给还留在
@@ -57,6 +58,8 @@ const BACKUP_DIR: &str = ".backup";
 const CACHE_DIR: &str = ".store";
 /// 已安装目录的重扫间隔：安装 / 卸载之后会立刻扫，平时一秒一次够用。
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+/// 已安装插件版本明细的最大并发数。
+const DETAIL_CONCURRENCY: usize = 4;
 /// 连不上 / 解析不了 DNS 就别吊着：10 秒足够。
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 等响应头最多 30 秒（服务器接了连接却不回话）。
@@ -79,19 +82,20 @@ pub enum StoreKey {
     Close,
 }
 
-/// 插件商店的全部状态。
 pub struct Store {
     plugin_dir: PathBuf,
-    /// `None` = 未配置。**不要**自己造默认 URL：托管方是外部商城。
-    registry_url: Option<String>,
+    /// 插件源列表。空 = 未配置；顺序决定同 id 插件的优先级。
+    registry_urls: Vec<String>,
+    /// 每个源各自的索引；合并展示时按 registry_urls 的顺序去重。
+    source_indices: BTreeMap<String, Index>,
 
     // 索引
     index: Option<Index>,
     index_error: Option<String>,
     loading_index: bool,
-    /// 服务器回 304、本地却读不出缓存时，已经用「不带 ETag」重拉过一次（防止死循环）。
-    retried_without_etag: bool,
-    /// 首帧自动拉一次索引（有 URL 才拉；`r` 手动刷新走同一个入口）。
+    /// 某个源回 304 且本地无缓存时，只允许不带 ETag 重拉一次。
+    index_retried_without_etag: BTreeSet<String>,
+    /// 首帧自动拉一次索引（有 URL 才拉；r 手动刷新走同一个入口）。
     auto_loaded: bool,
 
     // 已安装（从磁盘扫描，不读索引）
@@ -100,31 +104,35 @@ pub struct Store {
     scan_dirty: bool,
 
     // 明细分片（schema 2）与版本选择
-    /// 本地缓存目录：`<plugin_dir>/.store/`（索引 + 分片 + ETag）。
+    /// 本地缓存目录：plugin_dir/.store/（按源 URL 分目录）。
     cache_dir: PathBuf,
-    /// 已拉下来的分片：id → 完整条目。schema 1 的条目本身就在 `index` 里，不进这里。
+    /// 已拉下来的分片：id → 完整条目。schema 1 的条目本身就在 index 里，不进这里。
     details: BTreeMap<String, IndexPlugin>,
-    /// 正在拉的分片 id（同一时刻只拉一个）。
-    detail_loading: Option<String>,
+    /// 正在拉的分片 id；并发有上限，避免已安装很多时把网络打满。
+    detail_loading: BTreeSet<String>,
+    /// 等待拉取的明细；已安装插件会优先排队。
+    detail_queue: VecDeque<String>,
+    /// 索引换代后丢弃旧线程回投，避免把旧源的版本表挂到新条目上。
+    detail_generation: u64,
     /// 分片拉取失败：id → 原文。选中时显示，不挡列表。
     detail_errors: BTreeMap<String, String>,
-    /// 用户手动选的版本：id → version（`v` 打开选择器；不改索引）。
+    /// 用户手动选的版本：id → version（v 打开选择器；不改索引）。
     chosen_versions: BTreeMap<String, String>,
     /// 版本选择器开着时的状态。
     version_picker: Option<VersionPicker>,
-    /// `i` 打开的一键安装框：输入 id → 依赖计划 → 确认安装。
+    /// i 打开的一键安装框：输入 id → 依赖计划 → 确认安装。
     install_dialog: Option<InstallDialog>,
     /// 算好的安装计划，正等人按 Enter 确认（依赖 / 硬依赖缺失时才会出现）。
     pending_install: Option<InstallPlan>,
 
     // 列表 / 详情 / 搜索
     query: String,
-    /// `Some` = 正在输入过滤词（草稿与 `query` 同步，Esc 回滚到进入前的值）。
+    /// Some = 正在输入过滤词（草稿与 query 同步，Esc 回滚到进入前的值）。
     search: Option<String>,
     query_before_search: Option<String>,
-    /// 过滤之后的下标（指向 `index.plugins`）。
+    /// 过滤之后的下标（指向 index.plugins）。
     filtered: Vec<usize>,
-    /// 因「本机跑不了」被隐藏的插件数（ABI 太新 / 没有本平台包 / 全下架）。
+    /// 因本机跑不了被隐藏的插件数（ABI 太新 / 没有本平台包 / 全下架）。
     hidden_incompatible: usize,
     selected: usize,
     list_offset: usize,
@@ -134,7 +142,7 @@ pub struct Store {
     // 后台任务
     busy: bool,
     status: Status,
-    /// 状态区里错误可见的行数（`render` 回填，PgUp/PgDn 靠它算滚动上限）。
+    /// 状态区里错误可见的行数（render 回填，PgUp/PgDn 靠它算滚动上限）。
     status_rows: u16,
     error_rows: u16,
     error_scroll: u16,
@@ -144,30 +152,39 @@ pub struct Store {
 }
 
 impl Store {
-    /// 建一个商店页。
-    ///
-    /// `registry_url` 为 `None` / 空串 = **未配置**：界面显示去哪配，绝不自己编一个默认地址。
-    /// 已安装列表立刻扫一次（纯本地目录，很快）。
+    /// 建一个商店页（兼容旧的单源配置；仅测试使用）。
+    #[cfg(test)]
     pub fn new(plugin_dir: PathBuf, registry_url: Option<String>) -> Self {
+        Self::with_registries(plugin_dir, registry_url.into_iter().collect())
+    }
+
+    /// 建一个多源商店页。空列表 = 未配置；绝不自己编默认地址。
+    pub fn with_registries(plugin_dir: PathBuf, registry_urls: Vec<String>) -> Self {
         let (tx, rx) = channel();
-        let registry_url = registry_url
+        let mut seen = BTreeSet::new();
+        let registry_urls = registry_urls
+            .into_iter()
             .map(|url| url.trim().to_owned())
-            .filter(|url| !url.is_empty());
+            .filter(|url| !url.is_empty() && seen.insert(url.clone()))
+            .collect();
         let cache_dir = plugin_dir.join(CACHE_DIR);
         let mut store = Self {
             cache_dir,
             plugin_dir,
-            registry_url,
+            registry_urls,
+            source_indices: BTreeMap::new(),
             index: None,
             index_error: None,
             loading_index: false,
-            retried_without_etag: false,
+            index_retried_without_etag: BTreeSet::new(),
             auto_loaded: false,
             installed: Vec::new(),
             last_scan: Instant::now(),
             scan_dirty: true,
             details: BTreeMap::new(),
-            detail_loading: None,
+            detail_loading: BTreeSet::new(),
+            detail_queue: VecDeque::new(),
+            detail_generation: 0,
             detail_errors: BTreeMap::new(),
             chosen_versions: BTreeMap::new(),
             version_picker: None,
@@ -194,21 +211,23 @@ impl Store {
         store
     }
 
-    /// 每帧调一次：排空后台线程消息、刷新已安装列表（最多一秒一次）。
+    /// 每帧调一次：排空后台线程消息、刷新已安装列表、推进版本明细队列。
     ///
-    /// 首帧顺手拉一次索引（有 URL 才拉）。这里**绝不做网络 / 解压**，只搬结果。
+    /// 首帧顺手拉一次索引（有源才拉）。这里绝不做网络 / 解压，只搬结果。
     pub fn tick(&mut self) {
         self.drain_events();
         if !self.auto_loaded {
             self.auto_loaded = true;
-            if self.registry_url.is_some() {
+            if !self.registry_urls.is_empty() {
                 self.load_index();
             }
         }
         if self.scan_dirty || self.last_scan.elapsed() >= SCAN_INTERVAL {
             self.rescan();
         }
-        // 选中项需要明细分片（schema 2）就顺手拉一次；有缓存 / 已拉过时是空操作。
+        self.queue_installed_details();
+        self.start_queued_details();
+        // 选中项需要明细分片（schema 2）就插到队首，有缓存 / 已拉过时是空操作。
         self.ensure_selected_detail();
     }
 
@@ -350,9 +369,9 @@ impl Store {
             .to_owned()
     }
 
-    /// 页面标题，例如 `插件商店 (12)`；有过滤词时显示 `插件商店 (3/12)`。
+    /// 页面标题，例如 插件商店 (12)；有过滤词时显示 插件商店 (3/12)。
     pub fn title(&self) -> String {
-        if self.registry_url.is_none() {
+        if self.registry_urls.is_empty() {
             return "插件商店（未配置）".to_owned();
         }
         if self.loading_index && self.index.is_none() {
@@ -390,14 +409,20 @@ enum Status {
     Error(String),
 }
 
-/// 后台线程 → 界面的消息。
+#[derive(Debug)]
+struct IndexFetch {
+    url: String,
+    result: Result<Option<Index>, String>,
+}
+
 #[derive(Debug)]
 enum Event {
-    /// 索引拉取结果（成功时已经校验过 schema）。`None` = 服务器说 304，缓存仍然有效。
-    Index(Result<Option<Index>, String>),
+    /// 所有插件源的索引拉取结果。None = 服务器说 304，缓存仍然有效。
+    Index(Vec<IndexFetch>),
     /// schema 2 明细分片结果。
     Detail {
         id: String,
+        generation: u64,
         result: Result<IndexPlugin, String>,
     },
     /// 安装进度文本（给人看的一句话）。
@@ -416,15 +441,48 @@ struct InstalledOutcome {
     path: PathBuf,
 }
 
-/// 磁盘上已安装的一个包（只从 `plugin.json` 读，不 dlopen）。
 #[derive(Debug, Clone)]
 struct Installed {
     id: String,
+    name: String,
     version: String,
     kind: PluginKind,
     path: PathBuf,
-    /// 清单里声明的服务名：依赖解析靠它把「服务名」对到「插件 id」。
+    /// 清单里声明的服务名：依赖解析靠它把服务名对到插件 id。
     provides: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionState {
+    Upgrade,
+    Downgrade,
+    Switch,
+    Checking,
+    Unknown,
+    Unlisted,
+}
+
+impl VersionState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Upgrade => "[可升级]",
+            Self::Downgrade => "[可降级]",
+            Self::Switch => "[可换版本]",
+            Self::Checking => "[版本检查中]",
+            Self::Unknown => "[版本未知]",
+            Self::Unlisted => "[已安装·未收录]",
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Self::Upgrade => Color::Yellow,
+            Self::Downgrade => Color::Magenta,
+            Self::Switch => Color::Green,
+            Self::Checking => Color::Yellow,
+            Self::Unknown | Self::Unlisted => Color::DarkGray,
+        }
+    }
 }
 
 /// 一键安装框（按 i 打开）：只输 id，依赖由商店自己算。
@@ -650,7 +708,6 @@ pub(crate) struct Index {
     pub plugins: Vec<IndexPlugin>,
 }
 
-/// 索引里的一个插件。
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub(crate) struct IndexPlugin {
     #[serde(default)]
@@ -678,11 +735,15 @@ pub(crate) struct IndexPlugin {
     /// 空 = 明细就在本条目里（schema 1，或分片文件本身）。
     #[serde(default)]
     pub detail: String,
-    /// schema 2 摘要（只在轻索引里）：平台 → 该平台**可用**版本的 ABI 下界
-    /// （0 = 版本没声明 abi，按「任意宿主都能试」算）。分片里没有这份字段。
-    /// 空 = 老索引没有摘要：列表不做兼容过滤（宁多勿漏）。
+    /// schema 2 摘要（只在轻索引里）：平台 → 该平台可用版本的 ABI 下界。
     #[serde(default)]
     pub platform_min_abi: BTreeMap<String, u32>,
+    /// 合并多源时记下来源，分片 URL 必须相对自己的索引解析。
+    #[serde(skip)]
+    pub source_url: Option<String>,
+    /// 已安装但当前所有源都没有收录：只展示本地清单，不能从商店安装。
+    #[serde(skip)]
+    pub installed_only: bool,
 }
 
 /// schema 2 的明细分片：`{"schema":2,"plugin":{…}}`。
@@ -826,60 +887,36 @@ impl Store {
 // ── 安装 / 卸载 ────────────────────────────────────────────────────
 
 impl Store {
-    /// 重新拉索引 + 重扫已安装目录。
-    fn refresh(&mut self) {
-        self.rescan();
-        // 用户主动按 r：允许再走一次「304 → 清缓存重拉」。
-        self.retried_without_etag = false;
-        self.load_index();
-    }
-
-    /// 起后台线程拉索引；同一时刻只允许一个。
-    ///
-    /// 先读本地缓存让列表立刻可用，再带 `If-None-Match` 去校验（304 就什么都不用换）。
-    fn load_index(&mut self) {
-        let Some(url) = self.registry_url.clone() else {
-            self.fail(
-                "商店未配置：在 fuyubot.toml 写 [plugins].registry_url（或设 FUYUBOT_REGISTRY_URL），再按 r 重试",
-            );
-            return;
-        };
-        if self.loading_index {
-            return;
-        }
-        self.loading_index = true;
-        self.index_error = None;
-        self.set_status(Status::Loading);
-        if self.index.is_none() {
-            if let Some(index) = read_cached_index(&self.cache_dir, &url) {
-                self.apply_index(index, false);
+    /// 把各源索引合并成一份展示索引；同 id 由配置顺序里第一个源胜出。
+    fn rebuild_index(&mut self, announce: bool) {
+        let mut plugins = Vec::new();
+        let mut seen = BTreeSet::new();
+        for url in &self.registry_urls {
+            let Some(index) = self.source_indices.get(url) else {
+                continue;
+            };
+            for plugin in &index.plugins {
+                if !seen.insert(plugin.id.clone()) {
+                    continue;
+                }
+                let mut plugin = plugin.clone();
+                plugin.source_url = Some(url.clone());
+                plugins.push(plugin);
             }
         }
-        let cached_etag = read_cache_etag(&self.cache_dir, &url);
-        let tx = self.tx.clone();
-        let cache_dir = self.cache_dir.clone();
-        let spawned = thread::Builder::new()
-            .name("fuyubot-store-index".to_owned())
-            .spawn(move || {
-                let result = fetch_index(&url, cached_etag.as_deref(), &cache_dir);
-                let _ = tx.send(Event::Index(result));
-            });
-        if let Err(error) = spawned {
-            self.loading_index = false;
-            self.fail(format!("起不了索引线程：{error}（重启面板再试）"));
-        }
-    }
-
-    /// 换一份新索引：明细缓存、版本选择、错误都跟着作废（它们都属于旧索引）。
-    fn apply_index(&mut self, index: Index, announce: bool) {
-        let count = index.plugins.len();
+        let count = plugins.len();
+        self.detail_generation = self.detail_generation.wrapping_add(1);
         self.details.clear();
         self.detail_errors.clear();
-        self.detail_loading = None;
+        self.detail_loading.clear();
+        self.detail_queue.clear();
         self.version_picker = None;
-        self.index = Some(index);
+        self.index = Some(Index {
+            schema: INDEX_SCHEMA_SHARDED,
+            plugins,
+        });
         self.refresh_filtered();
-        self.scan_dirty = true;
+        self.queue_installed_details();
         if announce {
             self.set_status(Status::Done(format!(
                 "索引已更新：{count} 个插件（/ 搜索，Enter 安装，v 选版本，x 卸载）"
@@ -887,18 +924,255 @@ impl Store {
         }
     }
 
-    /// Enter：按索引装当前选中的插件。
+    /// 已安装条目只要仍是 schema 2 轻条目，就全部排进版本检查队列。
+    fn queue_installed_details(&mut self) {
+        let needed: Vec<String> = self
+            .installed
+            .iter()
+            .filter_map(|installed| {
+                let plugin = self
+                    .index
+                    .as_ref()?
+                    .plugins
+                    .iter()
+                    .find(|plugin| plugin.id == installed.id)?;
+                (plugin.versions.is_empty()
+                    && !plugin.detail.trim().is_empty()
+                    && !plugin.installed_only)
+                    .then(|| plugin.id.clone())
+            })
+            .collect();
+        self.detail_queue
+            .retain(|id| needed.iter().any(|needed| needed == id));
+        for id in needed {
+            if !self.details.contains_key(&id)
+                && !self.detail_errors.contains_key(&id)
+                && !self.detail_loading.contains(&id)
+                && !self.detail_queue.contains(&id)
+            {
+                self.detail_queue.push_back(id);
+            }
+        }
+    }
+
+    fn enqueue_detail(&mut self, id: &str, priority: bool) {
+        let Some(plugin) = self
+            .index
+            .as_ref()
+            .and_then(|index| index.plugins.iter().find(|plugin| plugin.id == id))
+        else {
+            return;
+        };
+        if !plugin.versions.is_empty()
+            || plugin.detail.trim().is_empty()
+            || self.details.contains_key(id)
+            || self.detail_errors.contains_key(id)
+            || self.detail_loading.contains(id)
+        {
+            return;
+        }
+        if priority {
+            self.detail_queue.retain(|queued| queued != id);
+            self.detail_queue.push_front(id.to_owned());
+        } else if !self.detail_queue.iter().any(|queued| queued == id) {
+            self.detail_queue.push_back(id.to_owned());
+        }
+    }
+
+    fn start_queued_details(&mut self) {
+        while self.detail_loading.len() < DETAIL_CONCURRENCY {
+            let Some(id) = self.detail_queue.pop_front() else {
+                break;
+            };
+            if self.details.contains_key(&id)
+                || self.detail_errors.contains_key(&id)
+                || self.detail_loading.contains(&id)
+            {
+                continue;
+            }
+            self.start_detail(&id);
+        }
+    }
+
+    fn start_detail(&mut self, id: &str) {
+        let Some(plugin) = self
+            .index
+            .as_ref()
+            .and_then(|index| index.plugins.iter().find(|plugin| plugin.id == id))
+            .cloned()
+        else {
+            return;
+        };
+        if !plugin.versions.is_empty() || plugin.detail.trim().is_empty() {
+            return;
+        }
+        let index_url = plugin
+            .source_url
+            .clone()
+            .or_else(|| self.registry_urls.first().cloned());
+        let Some(index_url) = index_url else {
+            self.detail_errors
+                .insert(id.to_owned(), "插件源地址缺失".to_owned());
+            return;
+        };
+        let url = match resolve_detail_url(&index_url, plugin.detail.trim()) {
+            Ok(url) => url,
+            Err(error) => {
+                self.detail_errors.insert(id.to_owned(), error);
+                return;
+            }
+        };
+        let generation = self.detail_generation;
+        self.detail_loading.insert(id.to_owned());
+        let tx = self.tx.clone();
+        let id = id.to_owned();
+        let thread_id = id.clone();
+        let spawned = thread::Builder::new()
+            .name("fuyubot-store-detail".to_owned())
+            .spawn(move || {
+                let result = fetch_detail(&url, &thread_id);
+                let _ = tx.send(Event::Detail {
+                    id: thread_id,
+                    generation,
+                    result,
+                });
+            });
+        if let Err(error) = spawned {
+            self.detail_loading.remove(&id);
+            self.fail(format!("起不了明细线程：{error}（重启面板再试）"));
+        }
+    }
+
+    /// 304 且本地没缓存：只对这些源不带 ETag 重拉一次。
+    fn retry_indices(&mut self, urls: Vec<String>) {
+        if urls.is_empty() {
+            return;
+        }
+        self.loading_index = true;
+        self.set_status(Status::Loading);
+        let tx = self.tx.clone();
+        let cache_dir = self.cache_dir.clone();
+        let spawned = thread::Builder::new()
+            .name("fuyubot-store-index-retry".to_owned())
+            .spawn(move || {
+                let results = urls
+                    .into_iter()
+                    .map(|url| {
+                        clear_cache(&cache_dir, &url);
+                        IndexFetch {
+                            result: fetch_index(&url, None, &cache_dir),
+                            url,
+                        }
+                    })
+                    .collect();
+                let _ = tx.send(Event::Index(results));
+            });
+        if let Err(error) = spawned {
+            self.loading_index = false;
+            self.fail(format!("起不了索引重试线程：{error}（重启面板再试）"));
+        }
+    }
+
+    fn installed_state(&self, plugin: &IndexPlugin) -> Option<VersionState> {
+        let installed = self.installed(&plugin.id)?;
+        if plugin.installed_only {
+            return Some(VersionState::Unlisted);
+        }
+        let full = self.full_plugin(plugin);
+        if full.versions.is_empty() {
+            return Some(
+                if !full.detail.trim().is_empty() && !self.detail_errors.contains_key(&plugin.id) {
+                    VersionState::Checking
+                } else {
+                    VersionState::Unknown
+                },
+            );
+        }
+        let target = self.target_version(&full, ABI_VERSION).ok()?;
+        Some(
+            match compare_versions(&installed.version, &target.version)? {
+                std::cmp::Ordering::Less => VersionState::Upgrade,
+                std::cmp::Ordering::Greater => VersionState::Downgrade,
+                std::cmp::Ordering::Equal => VersionState::Switch,
+            },
+        )
+    }
+
+    /// 重新拉索引 + 重扫已安装目录，并重新检查已安装插件版本。
+    fn refresh(&mut self) {
+        self.rescan();
+        // 用户主动按 r：允许每个源再走一次「304 → 清缓存重拉」。
+        self.index_retried_without_etag.clear();
+        self.detail_generation = self.detail_generation.wrapping_add(1);
+        self.details.clear();
+        self.detail_errors.clear();
+        self.detail_loading.clear();
+        self.detail_queue.clear();
+        self.queue_installed_details();
+        self.load_index();
+    }
+
+    /// 起后台线程拉所有源；同一时刻只允许一个索引任务。
     ///
-    /// 所有「不该下载就能判掉」的检查都在主线程做完（yanked / 平台 / ABI / https / sha256），
-    /// 只有真正要下东西时才起线程。
+    /// 先读各源自缓存让列表立刻可用，再带各自的 If-None-Match 去校验。
+    fn load_index(&mut self) {
+        if self.registry_urls.is_empty() {
+            self.fail(
+                "商店未配置：在 fuyubot.toml 写 [plugins].registry_urls（旧 registry_url 仍兼容），再按 r 重试",
+            );
+            return;
+        }
+        if self.loading_index {
+            return;
+        }
+        self.loading_index = true;
+        self.index_error = None;
+        self.set_status(Status::Loading);
+        let mut cached_any = false;
+        for url in self.registry_urls.clone() {
+            if let Some(index) = read_cached_index(&self.cache_dir, &url) {
+                self.source_indices
+                    .insert(url.clone(), index_with_source(index, &url));
+                cached_any = true;
+            }
+        }
+        if cached_any {
+            self.rebuild_index(false);
+        }
+        let urls = self.registry_urls.clone();
+        let tx = self.tx.clone();
+        let cache_dir = self.cache_dir.clone();
+        let spawned = thread::Builder::new()
+            .name("fuyubot-store-index".to_owned())
+            .spawn(move || {
+                let results = urls
+                    .into_iter()
+                    .map(|url| IndexFetch {
+                        result: fetch_index(
+                            &url,
+                            read_cache_etag(&cache_dir, &url).as_deref(),
+                            &cache_dir,
+                        ),
+                        url,
+                    })
+                    .collect();
+                let _ = tx.send(Event::Index(results));
+            });
+        if let Err(error) = spawned {
+            self.loading_index = false;
+            self.fail(format!("起不了索引线程：{error}（重启面板再试）"));
+        }
+    }
+
+    /// Enter：按索引装当前选中的插件。
     fn start_install(&mut self) {
         if self.busy {
             self.set_status(Status::Working("安装进行中：等这一次结束再操作".to_owned()));
             return;
         }
-        if self.registry_url.is_none() {
+        if self.registry_urls.is_empty() {
             self.fail(
-                "商店未配置：在 fuyubot.toml 写 [plugins].registry_url（或设 FUYUBOT_REGISTRY_URL），再按 r 重试",
+                "商店未配置：在 fuyubot.toml 写 [plugins].registry_urls（旧 registry_url 仍兼容），再按 r 重试",
             );
             return;
         }
@@ -906,6 +1180,10 @@ impl Store {
             self.fail("先选一个插件：列表是空的就按 r 重新加载索引，或用 / 改过滤词");
             return;
         };
+        if light.installed_only {
+            self.fail(format!("{} 已安装，但当前插件源未收录", light.name));
+            return;
+        }
         self.submit_install(&light.id, false);
     }
 
@@ -1304,15 +1582,15 @@ fn run_install(
 // ── 一键安装（按 id）与依赖解析 ────────────────────────────────────
 
 impl Store {
-    /// `i`：打开一键安装框，默认带上当前选中插件的 id（手敲 id 也行）。
+    /// i：打开一键安装框，默认带上当前选中插件的 id（手敲 id 也行）。
     fn open_install_dialog(&mut self) {
         if self.busy {
             self.set_status(Status::Working("安装进行中：等这一次结束再操作".to_owned()));
             return;
         }
-        if self.registry_url.is_none() {
+        if self.registry_urls.is_empty() {
             self.fail(
-                "商店未配置：在 fuyubot.toml 写 [plugins].registry_url（或设 FUYUBOT_REGISTRY_URL），再按 r 重试",
+                "商店未配置：在 fuyubot.toml 写 [plugins].registry_urls（旧 registry_url 仍兼容），再按 r 重试",
             );
             return;
         }
@@ -1323,6 +1601,7 @@ impl Store {
         }
         let prefill = self
             .selected_plugin()
+            .filter(|plugin| !plugin.installed_only)
             .map(|plugin| plugin.id.clone())
             .unwrap_or_default();
         self.install_dialog = Some(InstallDialog::new(prefill));
@@ -1378,14 +1657,20 @@ impl Store {
         let Some(index) = self.index.as_ref() else {
             return Err("索引还没加载好：等它拉完（或按 r）再试".to_owned());
         };
-        if let Some(plugin) = index.plugins.iter().find(|plugin| plugin.id == query) {
+        if let Some(plugin) = index
+            .plugins
+            .iter()
+            .find(|plugin| !plugin.installed_only && plugin.id == query)
+        {
             return Ok(self.full_plugin(plugin));
         }
         let lower = query.to_ascii_lowercase();
         let prefix: Vec<&IndexPlugin> = index
             .plugins
             .iter()
-            .filter(|plugin| plugin.id.to_ascii_lowercase().starts_with(&lower))
+            .filter(|plugin| {
+                !plugin.installed_only && plugin.id.to_ascii_lowercase().starts_with(&lower)
+            })
             .collect();
         if prefix.len() == 1 {
             return Ok(self.full_plugin(prefix[0]));
@@ -1404,7 +1689,9 @@ impl Store {
         let by_name: Vec<&IndexPlugin> = index
             .plugins
             .iter()
-            .filter(|plugin| plugin.name.to_ascii_lowercase().contains(&lower))
+            .filter(|plugin| {
+                !plugin.installed_only && plugin.name.to_ascii_lowercase().contains(&lower)
+            })
             .collect();
         if by_name.len() == 1 {
             return Ok(self.full_plugin(by_name[0]));
@@ -1608,9 +1895,9 @@ impl Store {
             self.set_status(Status::Working("安装进行中：等这一次结束再操作".to_owned()));
             return;
         }
-        if self.registry_url.is_none() {
+        if self.registry_urls.is_empty() {
             self.fail(
-                "商店未配置：在 fuyubot.toml 写 [plugins].registry_url（或设 FUYUBOT_REGISTRY_URL），再按 r 重试",
+                "商店未配置：在 fuyubot.toml 写 [plugins].registry_urls（旧 registry_url 仍兼容），再按 r 重试",
             );
             return;
         }
@@ -1637,7 +1924,6 @@ impl Store {
                 return;
             }
         };
-        // 只有「要连带装别的」或「硬依赖找不到」才需要确认：单装一个不该多一次按键。
         let needs_confirm = plan.jobs.len() > 1 || !plan.missing_hard().is_empty();
         if preview_only || needs_confirm {
             let summary = plan.summary();
@@ -1689,44 +1975,8 @@ impl Store {
 
     /// 拉某个插件的明细分片（一键安装解析依赖前要用到版本表）。
     fn request_detail(&mut self, id: &str) {
-        let Some(plugin) = self
-            .index
-            .as_ref()
-            .and_then(|index| index.plugins.iter().find(|plugin| plugin.id == id))
-        else {
-            return;
-        };
-        let detail = plugin.detail.trim().to_owned();
-        if detail.is_empty()
-            || self.details.contains_key(id)
-            || self.detail_errors.contains_key(id)
-            || self.detail_loading.as_deref() == Some(id)
-        {
-            return;
-        }
-        let Some(index_url) = self.registry_url.clone() else {
-            return;
-        };
-        let url = match resolve_detail_url(&index_url, &detail) {
-            Ok(url) => url,
-            Err(error) => {
-                self.detail_errors.insert(id.to_owned(), error);
-                return;
-            }
-        };
-        self.detail_loading = Some(id.to_owned());
-        let tx = self.tx.clone();
-        let id = id.to_owned();
-        let spawned = thread::Builder::new()
-            .name("fuyubot-store-detail".to_owned())
-            .spawn(move || {
-                let result = fetch_detail(&url, &id);
-                let _ = tx.send(Event::Detail { id, result });
-            });
-        if let Err(error) = spawned {
-            self.detail_loading = None;
-            self.fail(format!("起不了明细线程：{error}（重启面板再试）"));
-        }
+        self.enqueue_detail(id, false);
+        self.start_queued_details();
     }
 }
 
@@ -2191,6 +2441,29 @@ fn parse_index(bytes: &[u8]) -> Result<Index, String> {
     Ok(index)
 }
 
+/// 给索引条目打上来源标记；明细 URL 后续要相对这个地址解析。
+fn index_with_source(mut index: Index, url: &str) -> Index {
+    for plugin in &mut index.plugins {
+        plugin.source_url = Some(url.to_owned());
+    }
+    index
+}
+
+/// 只比较能解析的语义版本；完全相等的非语义版本仍视为同版。
+fn compare_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    let left = left.trim();
+    let right = right.trim();
+    if left == right {
+        return Some(std::cmp::Ordering::Equal);
+    }
+    let parse =
+        |raw: &str| Version::parse(raw.trim().trim_start_matches(|ch| ch == 'v' || ch == 'V')).ok();
+    match (parse(left), parse(right)) {
+        (Some(left), Some(right)) => Some(left.cmp(&right)),
+        _ => None,
+    }
+}
+
 /// 拉一个插件明细分片（schema 2）：`{"schema":2,"plugin":{…}}`。
 ///
 /// `expected_id` 必须和分片里的 id 一致：分片是外部数据，不能让它把「另一个插件」
@@ -2287,16 +2560,18 @@ struct CacheMeta {
     etag: Option<String>,
 }
 
-fn cache_paths(cache_dir: &Path) -> (PathBuf, PathBuf) {
+fn cache_paths(cache_dir: &Path, url: &str) -> (PathBuf, PathBuf) {
+    let key = hex_lower(&Sha256::digest(url.as_bytes()));
+    let source_dir = cache_dir.join(key);
     (
-        cache_dir.join("index.json"),
-        cache_dir.join("index.meta.json"),
+        source_dir.join("index.json"),
+        source_dir.join("index.meta.json"),
     )
 }
 
 /// 读缓存里的索引；没有 / 坏了 / 属于别的商城就当没有（缓存永远不是权威）。
 fn read_cached_index(cache_dir: &Path, url: &str) -> Option<Index> {
-    let (body, meta) = cache_paths(cache_dir);
+    let (body, meta) = cache_paths(cache_dir, url);
     let meta: CacheMeta = serde_json::from_slice(&std::fs::read(meta).ok()?).ok()?;
     if meta.url != url {
         return None;
@@ -2307,7 +2582,7 @@ fn read_cached_index(cache_dir: &Path, url: &str) -> Option<Index> {
 
 /// 读缓存里的 ETag；URL 对不上（换过商城）就不复用，免得拿别家的校验值。
 fn read_cache_etag(cache_dir: &Path, url: &str) -> Option<String> {
-    let (body, meta) = cache_paths(cache_dir);
+    let (body, meta) = cache_paths(cache_dir, url);
     if !body.is_file() {
         return None;
     }
@@ -2319,20 +2594,23 @@ fn read_cache_etag(cache_dir: &Path, url: &str) -> Option<String> {
     meta.etag.filter(|etag| !etag.trim().is_empty())
 }
 
-/// 清掉本地索引缓存（缓存坏了、或用户换了商城时用）。
-fn clear_cache(cache_dir: &Path) {
-    let (body, meta) = cache_paths(cache_dir);
+/// 清掉某个源的本地索引缓存（缓存坏了、或 304 无缓存重试前用）。
+fn clear_cache(cache_dir: &Path, url: &str) {
+    let (body, meta) = cache_paths(cache_dir, url);
     let _ = std::fs::remove_file(body);
     let _ = std::fs::remove_file(meta);
 }
 
-/// 原始字节落盘（写 `.tmp` 再 rename，别让半截文件被下次启动当成索引）。
+/// 原始字节落盘（写 .tmp 再 rename，别让半截文件被下次启动当成索引）。
 fn write_cache(cache_dir: &Path, url: &str, body: &[u8], etag: Option<&str>) {
-    if std::fs::create_dir_all(cache_dir).is_err() {
+    let (body_path, meta_path) = cache_paths(cache_dir, url);
+    let Some(source_dir) = body_path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(source_dir).is_err() {
         return;
     }
-    let (body_path, meta_path) = cache_paths(cache_dir);
-    let tmp = cache_dir.join("index.json.tmp");
+    let tmp = source_dir.join("index.json.tmp");
     if std::fs::write(&tmp, body).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return;
@@ -2346,7 +2624,7 @@ fn write_cache(cache_dir: &Path, url: &str, body: &[u8], etag: Option<&str>) {
         etag: etag.map(str::to_owned),
     };
     if let Ok(text) = serde_json::to_vec(&meta) {
-        let tmp = cache_dir.join("index.meta.json.tmp");
+        let tmp = source_dir.join("index.meta.json.tmp");
         if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &meta_path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -2461,50 +2739,87 @@ impl Store {
 
     fn handle_event(&mut self, event: Event) {
         match event {
-            Event::Index(Ok(Some(index))) => {
+            Event::Index(results) => {
                 self.loading_index = false;
-                self.retried_without_etag = false;
-                self.index_error = None;
-                self.apply_index(index, true);
-            }
-            Event::Index(Ok(None)) => {
-                // 304：缓存还是最新的，列表不动。
-                self.loading_index = false;
-                self.index_error = None;
-                if self.index.is_some() {
-                    self.set_status(Status::Done(
-                        "索引已是最新（304，用的是本地缓存）".to_owned(),
-                    ));
-                } else if self.retried_without_etag {
-                    // 没带 If-None-Match 也回 304、本地又没缓存：再重拉就是死循环（每轮还起一个线程）。
-                    self.retried_without_etag = false;
-                    self.fail(
-                        "服务器回了 304 但本地没有可用的索引缓存（连不带 If-None-Match 的请求也这样）：\
-                         上架方的服务端有问题；按 r 重试或找上架方",
-                    );
-                } else {
-                    // 缓存读不出来但服务器仍然回 304：清掉缓存，强制无 ETag 重拉一次。
-                    self.retried_without_etag = true;
-                    clear_cache(&self.cache_dir);
-                    self.load_index();
+                let mut updated = 0usize;
+                let mut unchanged = 0usize;
+                let mut errors = Vec::new();
+                let mut retries = Vec::new();
+                for IndexFetch { url, result } in results {
+                    match result {
+                        Ok(Some(index)) => {
+                            self.index_retried_without_etag.remove(&url);
+                            self.source_indices
+                                .insert(url.clone(), index_with_source(index, &url));
+                            updated += 1;
+                        }
+                        Ok(None) if self.source_indices.contains_key(&url) => unchanged += 1,
+                        Ok(None) if self.index_retried_without_etag.contains(&url) => {
+                            errors.push(format!(
+                                "{url}: 服务器回了 304 但本地没有可用缓存（不带 ETag 重拉仍如此）"
+                            ));
+                        }
+                        Ok(None) => {
+                            self.index_retried_without_etag.insert(url.clone());
+                            retries.push(url);
+                        }
+                        Err(error) => errors.push(format!("{url}: {error}")),
+                    }
                 }
+                if updated > 0 || self.index.is_none() {
+                    self.rebuild_index(false);
+                }
+                if !retries.is_empty() {
+                    self.retry_indices(retries);
+                    return;
+                }
+                if errors.is_empty() {
+                    self.index_error = None;
+                    if updated > 0 {
+                        self.set_status(Status::Done(format!(
+                            "索引已更新：{updated} 个源（/ 搜索，Enter 安装，v 选版本，x 卸载）"
+                        )));
+                    } else {
+                        self.set_status(Status::Done(
+                            "索引已是最新（304，用的是本地缓存）".to_owned(),
+                        ));
+                    }
+                } else if self.source_indices.is_empty() {
+                    let text = errors.join("\n");
+                    self.index_error = Some(text.clone());
+                    self.fail(text);
+                } else {
+                    self.index_error = None;
+                    self.set_status(Status::Done(format!(
+                        "索引更新完成；{} 个源失败，继续使用已有数据：{}",
+                        errors.len(),
+                        errors.join("；")
+                    )));
+                }
+                let _ = unchanged;
             }
-            Event::Index(Err(error)) => {
-                self.loading_index = false;
-                // 旧索引留着：网络抖一下不该把列表清空。
-                self.index_error = Some(error);
-                self.status = Status::Idle;
-                self.error_scroll = 0;
-            }
-            Event::Detail { id, result } => {
-                self.detail_loading = None;
+            Event::Detail {
+                id,
+                generation,
+                result,
+            } => {
+                if generation != self.detail_generation {
+                    return;
+                }
+                self.detail_loading.remove(&id);
                 match result {
-                    Ok(plugin) => {
+                    Ok(mut plugin) => {
+                        if let Some(light) = self
+                            .index
+                            .as_ref()
+                            .and_then(|index| index.plugins.iter().find(|light| light.id == id))
+                        {
+                            plugin.source_url = light.source_url.clone();
+                        }
                         self.detail_errors.remove(&id);
                         self.details.insert(id, plugin);
-                        // 分片可能推翻轻索引摘要（老索引没有 platform_min_abi）：
-                        // 重算列表，别把「其实装不了」的条目留在可见列表里。
                         self.refresh_filtered();
+                        self.queue_installed_details();
                     }
                     Err(error) => {
                         self.detail_errors.insert(id, error);
@@ -2531,6 +2846,8 @@ impl Store {
         self.installed = scan_installed(&self.plugin_dir);
         self.last_scan = Instant::now();
         self.scan_dirty = false;
+        self.refresh_filtered();
+        self.queue_installed_details();
     }
 
     fn installed(&self, id: &str) -> Option<&Installed> {
@@ -2561,16 +2878,20 @@ impl Store {
         index.plugins.get(position)
     }
 
-    /// 列表条目可能是 schema 2 的轻条目（`versions` 为空、`detail` 指向分片）：
-    /// 已拉下来的分片优先，否则退回轻条目本身。
+    /// 列表条目可能是 schema 2 的轻条目：已拉下来的分片优先，否则退回轻条目本身。
     fn full_plugin(&self, plugin: &IndexPlugin) -> IndexPlugin {
         if !plugin.versions.is_empty() || plugin.detail.trim().is_empty() {
             return plugin.clone();
         }
-        self.details
+        let mut full = self
+            .details
             .get(&plugin.id)
             .cloned()
-            .unwrap_or_else(|| plugin.clone())
+            .unwrap_or_else(|| plugin.clone());
+        if full.source_url.is_none() {
+            full.source_url = plugin.source_url.clone();
+        }
+        full
     }
 
     fn selected_full_plugin(&self) -> Option<IndexPlugin> {
@@ -2578,53 +2899,25 @@ impl Store {
             .map(|plugin| self.full_plugin(plugin))
     }
 
-    /// 本机能不能跑这个插件：分片已拉下来就按真实版本表判断，否则用轻索引摘要。
+    /// 本机能不能跑这个插件；已安装条目不因商店兼容性被隐藏。
     fn usable_here(&self, plugin: &IndexPlugin) -> bool {
+        if plugin.installed_only || self.installed(&plugin.id).is_some() {
+            return true;
+        }
         match self.details.get(&plugin.id) {
             Some(full) => plugin_usable_here(full, ABI_VERSION),
             None => plugin_usable_here(plugin, ABI_VERSION),
         }
     }
 
-    /// 选中的条目要版本数据但分片还没下来：起一个后台任务去拉。
-    /// 每帧调；重复调用由 `detail_loading` / `details` / `detail_errors` 挡掉。
+    /// 选中的条目要版本数据但分片还没下来：插到队首。
     fn ensure_selected_detail(&mut self) {
         let Some(plugin) = self.selected_plugin() else {
             return;
         };
         let id = plugin.id.clone();
-        let detail = plugin.detail.trim().to_owned();
-        if !plugin.versions.is_empty() || detail.is_empty() {
-            return;
-        }
-        if self.details.contains_key(&id)
-            || self.detail_errors.contains_key(&id)
-            || self.detail_loading.as_deref() == Some(id.as_str())
-        {
-            return;
-        }
-        let Some(index_url) = self.registry_url.clone() else {
-            return;
-        };
-        let url = match resolve_detail_url(&index_url, &detail) {
-            Ok(url) => url,
-            Err(error) => {
-                self.detail_errors.insert(id, error);
-                return;
-            }
-        };
-        self.detail_loading = Some(id.clone());
-        let tx = self.tx.clone();
-        let spawned = thread::Builder::new()
-            .name("fuyubot-store-detail".to_owned())
-            .spawn(move || {
-                let result = fetch_detail(&url, &id);
-                let _ = tx.send(Event::Detail { id, result });
-            });
-        if let Err(error) = spawned {
-            self.detail_loading = None;
-            self.fail(format!("起不了明细线程：{error}（重启面板再试）"));
-        }
+        self.enqueue_detail(&id, true);
+        self.start_queued_details();
     }
 
     /// 最终要装的版本：用户 `v` 选过的优先，否则按 ABI / 平台 / yanked 自动选。
@@ -2652,15 +2945,59 @@ impl Store {
         select_version(plugin, host_abi)
     }
 
-    /// 重算过滤结果（索引变了 / 过滤词变了才需要调）。
+    /// 重算过滤结果，并把所有已安装插件（包括未收录的）置顶。
     fn refresh_filtered(&mut self) {
+        let selected_id = self.selected_plugin().map(|plugin| plugin.id.clone());
         let query = self.query.trim().to_ascii_lowercase();
+        let installed_ids: BTreeSet<String> = self
+            .installed
+            .iter()
+            .map(|installed| installed.id.clone())
+            .collect();
+
+        if self.index.is_none() && !self.installed.is_empty() {
+            self.index = Some(Index::default());
+        }
+        if let Some(index) = self.index.as_mut() {
+            // 上一次为本地包合成的条目先删掉，避免重扫时越加越多。
+            index.plugins.retain(|plugin| !plugin.installed_only);
+            let mut existing: BTreeSet<String> = index
+                .plugins
+                .iter()
+                .map(|plugin| plugin.id.clone())
+                .collect();
+            for installed in &self.installed {
+                if !existing.insert(installed.id.clone()) {
+                    continue;
+                }
+                index.plugins.push(IndexPlugin {
+                    id: installed.id.clone(),
+                    name: if installed.name.trim().is_empty() {
+                        installed.id.clone()
+                    } else {
+                        installed.name.clone()
+                    },
+                    summary: "已安装（当前插件源未收录）".to_owned(),
+                    installed_only: true,
+                    ..IndexPlugin::default()
+                });
+            }
+            index.plugins.sort_by(|left, right| {
+                let left_installed = installed_ids.contains(&left.id);
+                let right_installed = installed_ids.contains(&right.id);
+                right_installed.cmp(&left_installed)
+            });
+        }
+
         let mut filtered = Vec::new();
         let mut hidden_incompatible = 0usize;
         if let Some(index) = &self.index {
             for (position, plugin) in index.plugins.iter().enumerate() {
-                // 只列本机能跑的：ABI 超了 / 没有本平台包 / 全下架的都不出现在列表里。
-                if !self.usable_here(plugin) {
+                // 已安装插件永远可见：哪怕商店没有兼容版本，也不能从列表里消失。
+                if !installed_ids.contains(&plugin.id)
+                    && !plugin.installed_only
+                    && !self.usable_here(plugin)
+                {
                     hidden_incompatible += 1;
                     continue;
                 }
@@ -2671,6 +3008,18 @@ impl Store {
         }
         self.filtered = filtered;
         self.hidden_incompatible = hidden_incompatible;
+        if let Some(id) = selected_id {
+            if let Some(index) = &self.index {
+                if let Some(position) = self.filtered.iter().copied().position(|position| {
+                    index
+                        .plugins
+                        .get(position)
+                        .is_some_and(|plugin| plugin.id == id)
+                }) {
+                    self.selected = position;
+                }
+            }
+        }
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
@@ -2701,6 +3050,18 @@ impl Store {
     }
 
     fn status_line(&self) -> (String, Color) {
+        if !self.busy
+            && !matches!(self.status, Status::Error(_))
+            && (!self.detail_queue.is_empty() || !self.detail_loading.is_empty())
+        {
+            return (
+                format!(
+                    "… 正在检查插件版本（剩余 {} 项）",
+                    self.detail_queue.len() + self.detail_loading.len()
+                ),
+                Color::Yellow,
+            );
+        }
         match &self.status {
             Status::Error(text) => (format!("✕ {}", first_line(text)), Color::Red),
             Status::Working(text) => (format!("… {}", first_line(text)), Color::Yellow),
@@ -2712,9 +3073,9 @@ impl Store {
                         "✕ 商店索引加载失败（错误原文见下 · r 重试）".to_owned(),
                         Color::Red,
                     )
-                } else if self.registry_url.is_none() {
+                } else if self.registry_urls.is_empty() {
                     (
-                        "商店未配置：在 fuyubot.toml 写 [plugins].registry_url（或设 FUYUBOT_REGISTRY_URL）"
+                        "商店未配置：在 fuyubot.toml 写 [plugins].registry_urls（旧 registry_url 仍兼容）"
                             .to_owned(),
                         Color::Yellow,
                     )
@@ -2741,8 +3102,8 @@ impl Store {
     fn empty_list_message(&self) -> &'static str {
         if self.loading_index {
             "正在加载索引…"
-        } else if self.registry_url.is_none() {
-            "商店未配置：在 fuyubot.toml 的 [plugins] 里写 registry_url（或设 FUYUBOT_REGISTRY_URL），再按 r"
+        } else if self.registry_urls.is_empty() {
+            "商店未配置：在 fuyubot.toml 的 [plugins] 里写 registry_urls（旧 registry_url 仍兼容），再按 r"
         } else if self.index.is_none() {
             "索引还没加载成功：按 r 重试（错误原文在下面）"
         } else if self.query.trim().is_empty() && self.hidden_incompatible > 0 {
@@ -2791,6 +3152,7 @@ fn collect_installed(dir: &Path, out: &mut Vec<Installed>) {
         };
         out.push(Installed {
             id: manifest.id,
+            name: manifest.name,
             version: manifest.version,
             kind: manifest.kind,
             path,
@@ -2896,19 +3258,13 @@ impl Store {
             .map(str::trim)
             .filter(|version| !version.is_empty())
             .unwrap_or("—");
-        // schema 1 的条目自带版本表；schema 2 要等分片下来才谈得上「本宿主装哪个」。
-        let full = if plugin.versions.is_empty() {
-            self.details.get(&plugin.id)
-        } else {
-            Some(plugin)
-        };
-        let target = full.and_then(|full| self.target_version(full, ABI_VERSION).ok());
+        let full = self.full_plugin(plugin);
+        let target = self.target_version(&full, ABI_VERSION).ok();
         let mut spans = vec![Span::styled(
             plugin.name.clone(),
             Style::new().add_modifier(Modifier::BOLD),
         )];
         match target {
-            // 最新版 ABI 太新、已回退到旧版本：列表里直接标出来，别让人以为装的是 latest。
             Some(version) if version.version != latest => {
                 spans.push(Span::styled(
                     format!("  {}", version.version),
@@ -2925,14 +3281,15 @@ impl Store {
             )),
         }
         if let Some(installed) = self.installed(&plugin.id) {
-            let label = if target.is_some_and(|target| target.version != installed.version) {
-                "  [可换版本]"
-            } else {
-                "  [已安装]"
-            };
             spans.push(Span::styled(
-                label,
-                Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+                format!("  已装 {}", installed.version),
+                Style::new().fg(Color::DarkGray),
+            ));
+        }
+        if let Some(state) = self.installed_state(plugin) {
+            spans.push(Span::styled(
+                format!("  {}", state.label()),
+                Style::new().fg(state.color()).add_modifier(Modifier::BOLD),
             ));
         }
         ListItem::new(Line::from(spans))
@@ -3194,6 +3551,17 @@ impl Store {
             Line::from(""),
         ];
 
+        if plugin.installed_only {
+            let installed = self.installed(&plugin.id).expect("本地条目必有已安装清单");
+            lines.push(kv(
+                "已安装",
+                format!("{}（{}）", installed.version, installed.kind.as_str()),
+            ));
+            lines.push(kv("商店来源", "当前插件源未收录".to_owned()));
+            lines.push(kv("操作", "x 卸载；Enter 不可用".to_owned()));
+            return lines;
+        }
+
         let target = self.target_version(plugin, ABI_VERSION).ok();
         let latest = plugin
             .latest
@@ -3206,6 +3574,13 @@ impl Store {
             lines.push(kv(
                 "已安装",
                 format!("{}（{}）", installed.version, installed.kind.as_str()),
+            ));
+        }
+        if let Some(state) = self.installed_state(plugin) {
+            lines.push(kv_styled(
+                "版本状态",
+                state.label().to_owned(),
+                state.color(),
             ));
         }
         if !plugin.versions.is_empty() {
@@ -3283,16 +3658,26 @@ impl Store {
                 .join(", ");
             lines.push(kv("版本", versions));
             if let (Some(installed), Some(target)) = (self.installed(&plugin.id), target) {
-                if installed.version != target.version {
+                if matches!(
+                    self.installed_state(plugin),
+                    Some(VersionState::Upgrade | VersionState::Downgrade)
+                ) {
+                    lines.push(kv("操作", {
+                        let action = match self.installed_state(plugin) {
+                            Some(VersionState::Upgrade) => "升级",
+                            Some(VersionState::Downgrade) => "降级",
+                            _ => unreachable!("条件已限定为升级或降级"),
+                        };
+                        format!(
+                            "Enter 从 {} {action} 到 {}；v 选版本；b 回滚",
+                            installed.version, target.version
+                        )
+                    }));
+                } else if backup_path(&self.plugin_dir, &installed.path).is_dir() {
                     lines.push(kv(
                         "操作",
-                        format!(
-                            "Enter 从 {} 换成 {}；v 选版本；b 回滚",
-                            installed.version, target.version
-                        ),
+                        "已是目标版本；v 可换版本；b 可回滚到上一版本".to_owned(),
                     ));
-                } else if backup_path(&self.plugin_dir, &installed.path).is_dir() {
-                    lines.push(kv("操作", "已是目标版本；b 可回滚到上一版本".to_owned()));
                 }
             }
         }
@@ -3680,12 +4065,22 @@ mod tests {
             temp("retry304"),
             Some("https://example.com/index.json".to_owned()),
         );
-        store.retried_without_etag = true;
-        store.handle_event(Event::Index(Ok(None)));
+        store
+            .index_retried_without_etag
+            .insert("https://example.com/index.json".to_owned());
+        store.handle_event(Event::Index(vec![IndexFetch {
+            url: "https://example.com/index.json".to_owned(),
+            result: Ok(None),
+        }]));
         assert!(!store.loading_index, "不该再起线程重拉");
         let error = store.error_text().expect("第二次 304 该报错");
         assert!(error.contains("304"), "{error}");
-        assert!(!store.retried_without_etag, "报错后该复位，下次 r 还能再试");
+        assert!(
+            store
+                .index_retried_without_etag
+                .contains("https://example.com/index.json"),
+            "本次加载保持已重试标记；按 r 会清空后重新允许一次"
+        );
     }
 
     #[test]
@@ -3738,7 +4133,8 @@ mod tests {
             "换过商城就不能复用旧 ETag"
         );
         // 没有 body 时也不该把 ETag 交出去（否则 304 会拿到空列表）。
-        std::fs::remove_file(cache.join("index.json")).unwrap();
+        let (body, _) = cache_paths(&cache, url);
+        std::fs::remove_file(body).unwrap();
         assert!(read_cache_etag(&cache, url).is_none());
         assert!(read_cached_index(&cache, url).is_none());
     }
@@ -4550,5 +4946,228 @@ mod tests {
             store.pending_install.is_none(),
             "不需要确认的单装不该停在确认态"
         );
+    }
+
+    #[test]
+    fn multiple_sources_merge_in_priority_order_and_keep_detail_base() {
+        let first = "https://first.example/index.json";
+        let second = "https://second.example/index.json";
+        let mut store = Store::with_registries(
+            temp("multi-source").join("plugins"),
+            vec![first.to_owned(), second.to_owned()],
+        );
+        let plugin = |id: &str, latest: &str| IndexPlugin {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            latest: Some(latest.to_owned()),
+            ..IndexPlugin::default()
+        };
+        store.source_indices.insert(
+            first.to_owned(),
+            index_with_source(
+                Index {
+                    plugins: vec![plugin("dup", "1.0.0"), plugin("first.only", "1.0.0")],
+                    ..Index::default()
+                },
+                first,
+            ),
+        );
+        store.source_indices.insert(
+            second.to_owned(),
+            index_with_source(
+                Index {
+                    plugins: vec![plugin("dup", "9.0.0"), plugin("second.only", "1.0.0")],
+                    ..Index::default()
+                },
+                second,
+            ),
+        );
+
+        store.rebuild_index(false);
+
+        let index = store.index.as_ref().unwrap();
+        assert_eq!(index.plugins.len(), 3, "同 id 只能出现一次");
+        let dup = index
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == "dup")
+            .unwrap();
+        assert_eq!(dup.latest.as_deref(), Some("1.0.0"), "第一个源优先");
+        assert_eq!(
+            dup.source_url.as_deref(),
+            Some(first),
+            "分片必须相对自己的源"
+        );
+    }
+
+    #[test]
+    fn multiple_source_caches_do_not_overwrite_each_other() {
+        let cache = temp("multi-cache").join(CACHE_DIR);
+        let first = "https://first.example/index.json";
+        let second = "https://second.example/index.json";
+        write_cache(&cache, first, INDEX_JSON.as_bytes(), Some("\"first\""));
+        write_cache(&cache, second, INDEX_JSON.as_bytes(), Some("\"second\""));
+
+        assert_eq!(read_cached_index(&cache, first).unwrap().plugins.len(), 1);
+        assert_eq!(read_cached_index(&cache, second).unwrap().plugins.len(), 1);
+        assert_eq!(read_cache_etag(&cache, first).as_deref(), Some("\"first\""));
+        assert_eq!(
+            read_cache_etag(&cache, second).as_deref(),
+            Some("\"second\"")
+        );
+    }
+
+    #[test]
+    fn installed_plugins_are_first_and_unlisted_entries_stay_visible() {
+        let mut store = Store::with_registries(
+            temp("installed-first").join("plugins"),
+            vec!["https://example.com/index.json".to_owned()],
+        );
+        store.installed = vec![
+            Installed {
+                id: "z.local".to_owned(),
+                name: "Zeta".to_owned(),
+                version: "3.0.0".to_owned(),
+                kind: PluginKind::Native,
+                path: PathBuf::new(),
+                provides: Vec::new(),
+            },
+            Installed {
+                id: "a.installed".to_owned(),
+                name: "Alpha".to_owned(),
+                version: "1.0.0".to_owned(),
+                kind: PluginKind::Native,
+                path: PathBuf::new(),
+                provides: Vec::new(),
+            },
+        ];
+        store.index = Some(Index {
+            plugins: vec![
+                IndexPlugin {
+                    id: "a.installed".to_owned(),
+                    name: "Alpha".to_owned(),
+                    latest: Some("9.0.0".to_owned()),
+                    versions: vec![IndexVersion {
+                        version: "9.0.0".to_owned(),
+                        abi: Some(ABI_VERSION + 1),
+                        assets: BTreeMap::from([("any".to_owned(), Asset::default())]),
+                        ..IndexVersion::default()
+                    }],
+                    ..IndexPlugin::default()
+                },
+                IndexPlugin {
+                    id: "shop.available".to_owned(),
+                    name: "Available".to_owned(),
+                    ..IndexPlugin::default()
+                },
+            ],
+            ..Index::default()
+        });
+
+        store.refresh_filtered();
+
+        let ids: Vec<&str> = store
+            .filtered
+            .iter()
+            .map(|position| store.index.as_ref().unwrap().plugins[*position].id.as_str())
+            .collect();
+        assert_eq!(ids, ["a.installed", "z.local", "shop.available"]);
+        assert!(
+            store.find_plugin("z.local").is_err(),
+            "未收录的本地包不能安装"
+        );
+    }
+
+    #[test]
+    fn installed_version_states_distinguish_upgrade_downgrade_and_switch() {
+        let mut store = Store::with_registries(
+            temp("version-states").join("plugins"),
+            vec!["https://example.com/index.json".to_owned()],
+        );
+        let version = |version: &str| IndexVersion {
+            version: version.to_owned(),
+            abi: Some(0),
+            assets: BTreeMap::from([("any".to_owned(), Asset::default())]),
+            ..IndexVersion::default()
+        };
+        let plugin = IndexPlugin {
+            id: "demo".to_owned(),
+            name: "Demo".to_owned(),
+            latest: Some("2.0.0".to_owned()),
+            versions: vec![version("1.0.0"), version("2.0.0")],
+            ..IndexPlugin::default()
+        };
+        store.index = Some(Index {
+            plugins: vec![plugin.clone()],
+            ..Index::default()
+        });
+
+        for (installed, expected) in [
+            ("1.0.0", VersionState::Upgrade),
+            ("2.0.0", VersionState::Switch),
+            ("3.0.0", VersionState::Downgrade),
+        ] {
+            store.installed = vec![Installed {
+                id: plugin.id.clone(),
+                name: plugin.name.clone(),
+                version: installed.to_owned(),
+                kind: PluginKind::Native,
+                path: PathBuf::new(),
+                provides: Vec::new(),
+            }];
+            assert_eq!(
+                store.installed_state(&plugin),
+                Some(expected),
+                "{installed}"
+            );
+        }
+    }
+
+    #[test]
+    fn installed_sharded_plugins_are_all_queued_for_version_checks() {
+        let mut store = Store::with_registries(
+            temp("queue-installed").join("plugins"),
+            vec!["https://example.com/index.json".to_owned()],
+        );
+        store.installed = ["shard.a", "shard.b", "inline.c"]
+            .into_iter()
+            .map(|id| Installed {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                version: "1.0.0".to_owned(),
+                kind: PluginKind::Native,
+                path: PathBuf::new(),
+                provides: Vec::new(),
+            })
+            .collect();
+        let light = |id: &str| IndexPlugin {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            detail: format!("plugins/{id}.json"),
+            ..IndexPlugin::default()
+        };
+        store.index = Some(Index {
+            plugins: vec![
+                light("shard.a"),
+                light("shard.b"),
+                IndexPlugin {
+                    id: "inline.c".to_owned(),
+                    name: "Inline".to_owned(),
+                    versions: vec![IndexVersion {
+                        version: "1.0.0".to_owned(),
+                        assets: BTreeMap::from([("any".to_owned(), Asset::default())]),
+                        ..IndexVersion::default()
+                    }],
+                    ..IndexPlugin::default()
+                },
+            ],
+            ..Index::default()
+        });
+
+        store.queue_installed_details();
+
+        assert_eq!(store.detail_queue.len(), 2);
+        assert!(store.detail_queue.contains(&"shard.a".to_owned()));
+        assert!(store.detail_queue.contains(&"shard.b".to_owned()));
     }
 }

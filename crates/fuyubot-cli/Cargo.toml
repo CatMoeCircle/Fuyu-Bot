@@ -25,6 +25,7 @@ fuyubot-loader.workspace = true
 fuyubot-simplify.workspace = true
 fuyubot-tdlib.workspace = true
 ratatui.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # TUI 插件商店：索引/下载/解压/校验全部在这一层（不进运行时，也不单独建 crate）。

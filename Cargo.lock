@@ -614,6 +614,7 @@ dependencies = [
  "fuyubot-simplify",
  "fuyubot-tdlib",
  "ratatui",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
