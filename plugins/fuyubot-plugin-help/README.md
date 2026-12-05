@@ -43,6 +43,12 @@
   *插件管理（manage）*
   /plugins — 列出已安装和已禁用的插件（仅主人）
   ```
+- **群里的 `/help` 会自己消失**：从触发那一刻算起一分钟（`[plugin.fuyubot.help]` 的
+  `auto_delete_seconds`，`0` = 关掉），把**这条回复和触发它的命令**一起删掉
+  （`deleteMessages(revoke = true)`），别让命令刷屏。只对群 / 超级群生效：私聊是主人翻着看的
+  说明书，频道里删命令等于删一条历史，两者都不删；ephemeral 消息 API 不提供删除，那种命令
+  整体跳过。user 账户自己触发时回复是**编辑**原命令消息，两者是同一条，只删一次。
+  等这一分钟的工作线程可被 `stop()` 立刻叫醒——插件卸载不会卡在那儿一分钟。
 - 插件卸载 / 加载失败时，宿主按 owner 把它登记的命令整批摘掉；脚本插件按子作用域摘。
 - 产物随可执行文件一起打包；`fuyubot init` / `run` 会把它装成项目的
   `plugins/fuyubot.help/` 插件包（`plugin.json` + `bin/fuyubot_plugin_help.*`）。
