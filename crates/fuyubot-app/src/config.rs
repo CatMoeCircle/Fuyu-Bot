@@ -208,10 +208,15 @@ pub struct Plugins {
     ///
     /// 它只决定宿主**记不记**：低于门槛的既不留档也不写 stderr。插件照旧能调 `log`。
     pub log_level: Option<String>,
-    /// TUI 插件商店的索引地址（静态 JSON）。没配 = 商店页显示「未配置」。
+    /// 旧版单源配置，保留用于兼容已有 `fuyubot.toml`。
     ///
     /// 只被面板的商店页读；`fuyubot run` 不碰它（运行时永不下载，见 AGENTS 约束 61）。
     pub registry_url: Option<String>,
+    /// TUI 插件商店的索引地址列表（静态 JSON），按顺序合并。
+    ///
+    /// 非空时优先于旧字段 `registry_url`；没配 = 商店页显示「未配置」。
+    #[serde(default)]
+    pub registry_urls: Vec<String>,
 }
 
 impl Plugins {
@@ -229,6 +234,28 @@ impl Plugins {
             return Ok(DEFAULT_LOG_VERBOSITY);
         };
         parse_log_level(raw)
+    }
+
+    /// 实际使用的插件源：先 trim、过滤空串并按顺序去重。
+    ///
+    /// 新字段 `registry_urls` 解析后非空就只用它；否则回退到旧单源 `registry_url`。
+    pub fn resolved_registry_urls(&self) -> Vec<String> {
+        let mut urls: Vec<String> = Vec::new();
+        for raw in &self.registry_urls {
+            let url = raw.trim();
+            if !url.is_empty() && !urls.iter().any(|existing| existing.as_str() == url) {
+                urls.push(url.to_owned());
+            }
+        }
+        if urls.is_empty() {
+            if let Some(raw) = self.registry_url.as_deref() {
+                let url = raw.trim();
+                if !url.is_empty() {
+                    urls.push(url.to_owned());
+                }
+            }
+        }
+        urls
     }
 }
 
@@ -827,6 +854,12 @@ pub fn config_lines(config_path: &Path, root: &Path, config: &Config) -> Vec<Str
         "false（不读写缓存）".to_owned()
     };
     let cache_capacity = config.cache.capacity.unwrap_or(DEFAULT_CACHE_CAPACITY);
+    let registry_urls = config.plugins.resolved_registry_urls();
+    let registry_display = if registry_urls.is_empty() {
+        "未配置（registry_urls / 旧 registry_url；商店不可用）".to_owned()
+    } else {
+        registry_urls.join(", ")
+    };
     let mut lines = vec![
         format!("配置文件  {}{missing}", config_path.display()),
         format!("项目根    {}", root.display()),
@@ -870,16 +903,7 @@ pub fn config_lines(config_path: &Path, root: &Path, config: &Config) -> Vec<Str
                 .as_deref()
                 .unwrap_or("info（默认）")
         ),
-        format!(
-            "[plugins]   registry_url = {}",
-            config
-                .plugins
-                .registry_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("未配置（商店不可用）")
-        ),
+        format!("[plugins]   registry_urls = {registry_display}"),
         format!(
             "[update]    enabled      = {}",
             if config.update.enabled() {
@@ -1303,6 +1327,7 @@ mod tests {
                     dir: None,
                     log_level: Some(raw.to_owned()),
                     registry_url: None,
+                    registry_urls: Vec::new(),
                 }
                 .log_level()
                 .unwrap(),
@@ -1314,6 +1339,7 @@ mod tests {
             dir: None,
             log_level: Some("verbose".to_owned()),
             registry_url: None,
+            registry_urls: Vec::new(),
         }
         .log_level()
         .unwrap_err();
@@ -1543,6 +1569,11 @@ mod tests {
             ("telegram", "api_hash", "\"hash\""),
             ("plugins", "dir", "\"plugins2\""),
             ("plugins", "log_level", "\"debug\""),
+            (
+                "plugins",
+                "registry_urls",
+                "[\"https://example.test/index.json\"]",
+            ),
             ("tdlib", "path", "\"tdjson\""),
             ("tdlib", "log_verbosity", "3"),
             ("command", "whitelist_only", "false"),
@@ -1772,30 +1803,97 @@ mod tests {
         let config = load_config(Path::new("does-not-exist.toml")).unwrap();
         assert_eq!(config.bot.api_id, None);
     }
-    /// `registry_url` 要真的出现在 `fuyubot config` 的 `[plugins]` 段里。
+    /// `registry_urls` 要真的出现在 `fuyubot config` 的 `[plugins]` 段里，并兼容旧单源。
     #[test]
     fn config_lines_show_the_store_registry() {
         let root = temp("config-registry");
         let path = root.join(CONFIG_FILE);
         let mut config = Config::default();
 
-        config.plugins.registry_url = Some("https://example.test/index.json".to_owned());
+        config.plugins.registry_urls = vec![
+            " https://example.test/index.json ".to_owned(),
+            String::new(),
+            "https://example.test/index.json".to_owned(),
+            "https://second.test/index.json".to_owned(),
+        ];
+        config.plugins.registry_url = Some("https://legacy.test/index.json".to_owned());
         let lines = config_lines(&path, &root, &config).join("\n");
         assert!(
-            lines.contains("registry_url = https://example.test/index.json"),
+            lines.contains(
+                "registry_urls = https://example.test/index.json, https://second.test/index.json"
+            ),
+            "{lines}"
+        );
+        assert!(!lines.contains("https://legacy.test/index.json"), "{lines}");
+
+        config.plugins.registry_urls.clear();
+        let lines = config_lines(&path, &root, &config).join("\n");
+        assert!(
+            lines.contains("registry_urls = https://legacy.test/index.json"),
             "{lines}"
         );
 
         config.plugins.registry_url = None;
         let lines = config_lines(&path, &root, &config).join("\n");
-        assert!(lines.contains("registry_url = 未配置"), "{lines}");
+        assert!(lines.contains("registry_urls = 未配置"), "{lines}");
+        assert!(lines.contains("registry_url"), "{lines}");
 
-        // 模板默认写官方商店，用户可替换或删掉。
+        // 模板默认写官方商店，并说明多源顺序与旧字段兼容。
         assert!(
             CONFIG_TEMPLATE.contains(
-                "registry_url = \"https://catmoecircle.github.io/FuyuBot-plugins/index.json\""
+                "registry_urls = [\"https://catmoecircle.github.io/FuyuBot-plugins/index.json\"]"
             ),
             "模板缺默认商店地址：\n{CONFIG_TEMPLATE}"
+        );
+        assert!(CONFIG_TEMPLATE.contains("同 id 以第一个源为准"));
+        assert!(CONFIG_TEMPLATE.contains("旧 registry_url 仍兼容"));
+    }
+
+    /// 多源按顺序 trim、去空、去重；新源非空时忽略旧源，否则回退旧单源。
+    #[test]
+    fn plugin_registry_urls_prefer_multiple_sources_and_fall_back_to_legacy() {
+        let plugins = Plugins {
+            registry_url: Some("https://legacy.test/index.json".to_owned()),
+            registry_urls: vec![
+                " https://first.test/index.json ".to_owned(),
+                String::new(),
+                "https://first.test/index.json".to_owned(),
+                " https://second.test/index.json ".to_owned(),
+            ],
+            ..Plugins::default()
+        };
+        assert_eq!(
+            plugins.resolved_registry_urls(),
+            vec![
+                "https://first.test/index.json".to_owned(),
+                "https://second.test/index.json".to_owned(),
+            ]
+        );
+
+        let plugins = Plugins {
+            registry_url: Some(" https://legacy.test/index.json ".to_owned()),
+            registry_urls: vec!["  ".to_owned()],
+            ..Plugins::default()
+        };
+        assert_eq!(
+            plugins.resolved_registry_urls(),
+            vec!["https://legacy.test/index.json".to_owned()]
+        );
+
+        let plugins = Plugins {
+            registry_url: Some("  ".to_owned()),
+            ..Plugins::default()
+        };
+        assert!(plugins.resolved_registry_urls().is_empty());
+    }
+
+    #[test]
+    fn legacy_registry_url_deserializes_without_registry_urls() {
+        let plugins: Plugins =
+            toml::from_str("registry_url = \"https://legacy.test/index.json\"").unwrap();
+        assert_eq!(
+            plugins.resolved_registry_urls(),
+            vec!["https://legacy.test/index.json".to_owned()]
         );
     }
 }

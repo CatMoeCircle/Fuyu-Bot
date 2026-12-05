@@ -923,19 +923,34 @@ fn build_config_items(
         ConfigKind::Choice(&LOG_LEVEL_NAMES),
     );
 
-    let registry_url = config.plugins.registry_url.clone().unwrap_or_default();
+    let registry_urls = config.plugins.resolved_registry_urls();
+    let registry_literal = toml::Value::Array(
+        registry_urls
+            .iter()
+            .cloned()
+            .map(toml::Value::String)
+            .collect(),
+    )
+    .to_string();
+    let registry_note = if has("plugins", "registry_urls") {
+        "文件".to_owned()
+    } else if has("plugins", "registry_url") {
+        "旧 registry_url".to_owned()
+    } else {
+        "默认".to_owned()
+    };
     push_config_item(
         &mut items,
         "plugins",
-        "registry_url",
-        registry_url.clone(),
-        if registry_url.trim().is_empty() {
-            "未配置（商店不可用）".to_owned()
+        "registry_urls",
+        registry_literal.clone(),
+        if registry_urls.is_empty() {
+            "未配置（registry_urls / 兼容旧 registry_url；商店不可用）".to_owned()
         } else {
-            registry_url
+            registry_urls.join(", ")
         },
-        note("plugins", "registry_url"),
-        ConfigKind::Text { allow_empty: true },
+        registry_note,
+        ConfigKind::Toml(TomlShape::Array),
     );
 
     push_section(&mut items, "update");
@@ -1396,8 +1411,9 @@ pub struct App {
     pub disk_plugins: Vec<DiskPlugin>,
     /// TUI 插件商店（懒建：第一次进商店页才建，建的时候才拉索引）。
     pub store: Option<store::Store>,
-    /// 商店索引地址：`[plugins].registry_url` 或 `FUYUBOT_REGISTRY_URL`。
-    pub registry_url: Option<String>,
+    /// 商店索引地址列表：`[plugins].registry_urls`（兼容旧 `registry_url`）或
+    /// `FUYUBOT_REGISTRY_URL` 单源覆盖。
+    pub registry_urls: Vec<String>,
     /// 插件页选中了磁盘清单里的第几项（开关 `Space` 作用在它身上）。
     pub plugin_selected: usize,
     /// 插件页磁盘清单的滚动位置与视口高度（表头占 1 行）。
@@ -1547,7 +1563,7 @@ impl App {
             config_error: None,
             disk_plugins: Vec::new(),
             store: None,
-            registry_url: None,
+            registry_urls: Vec::new(),
             plugin_selected: 0,
             plugin_scroll: 0,
             plugin_view: 10,
@@ -1844,9 +1860,9 @@ impl App {
         if self.store.is_some() {
             return;
         }
-        self.store = Some(store::Store::new(
+        self.store = Some(store::Store::with_registries(
             self.plugin_dir.clone(),
-            self.registry_url.clone(),
+            self.registry_urls.clone(),
         ));
     }
 
@@ -1918,24 +1934,18 @@ impl App {
                     .map(scaffold::log_level_name)
                     .unwrap_or("info")
                     .to_owned();
-                // 商店索引地址：环境变量优先（便于临时换商城），其次 `[plugins].registry_url`。
-                let registry_url = std::env::var("FUYUBOT_REGISTRY_URL")
+                // 商店索引地址：环境变量优先（便于临时换商城），否则用配置里的多源列表。
+                // 旧 `[plugins].registry_url` 由配置解析方法兼容回退。
+                let registry_urls = std::env::var("FUYUBOT_REGISTRY_URL")
                     .ok()
                     .map(|url| url.trim().to_owned())
                     .filter(|url| !url.is_empty())
-                    .or_else(|| {
-                        config
-                            .plugins
-                            .registry_url
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|url| !url.is_empty())
-                            .map(str::to_owned)
-                    });
-                if registry_url != self.registry_url {
-                    // 地址变了：旧索引不该继续展示（安装目标可能已经不是同一个商城）。
+                    .map(|url| vec![url])
+                    .unwrap_or_else(|| config.plugins.resolved_registry_urls());
+                if registry_urls != self.registry_urls {
+                    // 地址列表变了：旧索引不该继续展示（安装目标可能已经不是同一个商城）。
                     self.store = None;
-                    self.registry_url = registry_url;
+                    self.registry_urls = registry_urls;
                 }
                 // 新版本检查：开关与仓库都跟着配置走（换了仓库，旧结果就不作数了）。
                 let update_enabled = config.update.enabled();
@@ -4911,6 +4921,18 @@ mod tests {
         assert!(!hash.editable(), "凭据只读");
         assert!(!hash.display.is_empty());
 
+        let registry = &app.config_items[config_index(&app, "plugins", "registry_urls")];
+        assert_eq!(registry.kind, ConfigKind::Toml(TomlShape::Array));
+        assert_eq!(
+            registry.value,
+            "[\"https://catmoecircle.github.io/FuyuBot-plugins/index.json\"]"
+        );
+        assert_eq!(
+            registry.display,
+            "https://catmoecircle.github.io/FuyuBot-plugins/index.json"
+        );
+        assert_eq!(registry.note, "文件");
+
         // 模板里的 [plugin.*] 即使为空也不该让配置页崩；核心项必须齐全。
         for (section, key) in [
             ("bot", "name"),
@@ -4920,7 +4942,7 @@ mod tests {
             ("command", "whitelist_only"),
             ("plugins", "dir"),
             ("plugins", "log_level"),
-            ("plugins", "registry_url"),
+            ("plugins", "registry_urls"),
             ("tdlib", "path"),
             ("tdlib", "log_verbosity"),
         ] {
@@ -4942,6 +4964,81 @@ mod tests {
                 .all(|item| item.section != "plugin" || !item.editable()),
             "没有 [plugin.*] 段时只给一行说明"
         );
+    }
+
+    #[test]
+    fn config_page_resolves_multiple_and_legacy_registry_sources() {
+        let root = temp("panel-registry-sources");
+        let path = root.join("fuyubot.toml");
+        std::fs::write(
+            &path,
+            "[plugins]\nregistry_urls = [\" https://one.test/index.json \", \"\", \"https://one.test/index.json\", \"https://two.test/index.json\"]\nregistry_url = \"https://legacy.test/index.json\"\n",
+        )
+        .unwrap();
+        let mut app = App::new(
+            root.clone(),
+            path.clone(),
+            None,
+            Duration::from_secs(1),
+            SpawnOptions::default(),
+        );
+
+        let registry = &app.config_items[config_index(&app, "plugins", "registry_urls")];
+        assert_eq!(registry.kind, ConfigKind::Toml(TomlShape::Array));
+        assert_eq!(
+            registry.value,
+            "[\"https://one.test/index.json\", \"https://two.test/index.json\"]"
+        );
+        assert_eq!(
+            registry.display,
+            "https://one.test/index.json, https://two.test/index.json"
+        );
+        assert_eq!(registry.note, "文件");
+
+        std::fs::write(
+            &path,
+            "[plugins]\nregistry_url = \" https://legacy.test/index.json \"\n",
+        )
+        .unwrap();
+        app.reload_config();
+        let registry = &app.config_items[config_index(&app, "plugins", "registry_urls")];
+        assert_eq!(registry.value, "[\"https://legacy.test/index.json\"]");
+        assert_eq!(registry.display, "https://legacy.test/index.json");
+        assert_eq!(registry.note, "旧 registry_url");
+
+        std::fs::write(&path, "[plugins]\n").unwrap();
+        app.reload_config();
+        let registry = &app.config_items[config_index(&app, "plugins", "registry_urls")];
+        assert_eq!(registry.value, "[]");
+        assert!(registry.display.contains("registry_urls"));
+        assert!(registry.display.contains("registry_url"));
+    }
+
+    #[test]
+    fn changing_registry_sources_clears_the_store() {
+        let root = temp("panel-registry-reload");
+        let path = scaffold::init(&root, "demo", 12345).unwrap();
+        let mut app = App::new(
+            root,
+            path.clone(),
+            None,
+            Duration::from_secs(1),
+            SpawnOptions::default(),
+        );
+        app.ensure_store();
+        assert!(app.store.is_some());
+
+        // 人为造一个不同的旧列表，再重读配置，确保热重载会丢掉旧商店状态。
+        app.registry_urls = vec!["https://sentinel.test/index.json".to_owned()];
+        scaffold::set_config_value(
+            &path,
+            "plugins",
+            "registry_urls",
+            "[\"https://one.test/index.json\", \"https://two.test/index.json\"]",
+        )
+        .unwrap();
+        app.reload_config();
+        assert!(app.store.is_none());
     }
 
     #[test]
@@ -5223,6 +5320,33 @@ mod tests {
             scaffold::load_config(&path).unwrap().command.prefix,
             Some(vec!["/".to_owned(), ".".to_owned()])
         );
+
+        app.config_selected = config_index(&app, "plugins", "registry_urls");
+        app.on_key(key(KeyCode::Enter));
+        let edit = app.config_edit.as_mut().unwrap();
+        edit.input =
+            "[\"https://one.test/index.json\", \"https://two.test/index.json\"]".to_owned();
+        edit.cursor = edit.input.chars().count();
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.config_edit.is_none(), "{:?}", app.config_edit);
+        let config = scaffold::load_config(&path).unwrap();
+        assert_eq!(
+            config.plugins.resolved_registry_urls(),
+            vec![
+                "https://one.test/index.json".to_owned(),
+                "https://two.test/index.json".to_owned(),
+            ]
+        );
+        let file: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let registry_written = match &file {
+            toml::Value::Table(root) => root
+                .get("plugins")
+                .and_then(toml::Value::as_table)
+                .and_then(|plugins| plugins.get("registry_urls"))
+                .is_some_and(toml::Value::is_array),
+            _ => false,
+        };
+        assert!(registry_written, "registry_urls 必须写回 TOML 数组");
 
         app.config_selected = config_index(&app, "command", "whitelist_only");
         app.on_key(key(KeyCode::Enter));

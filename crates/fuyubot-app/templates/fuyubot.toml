@@ -32,7 +32,9 @@ whitelist_only = true
 [plugins]
 dir = "plugins"
 log_level = "info"
-registry_url = "https://catmoecircle.github.io/FuyuBot-plugins/index.json"
+# 可配置多个插件源，按顺序合并；同 id 以第一个源为准。
+# 旧 registry_url 仍兼容；registry_urls 非空时优先。
+registry_urls = ["https://catmoecircle.github.io/FuyuBot-plugins/index.json"]
 
 [update]
 # 面板启动时问一次 GitHub 的 Releases API，有新版本就在顶栏与概览页提示。
@@ -47,3 +49,5 @@ log_verbosity = 1
 # 插件配置：[plugin.<插件名>]，例如
 # [plugin.fuyubot.manage]
 # reply_prefix = "已安装插件："
+# [plugin.fuyubot.help]
+# auto_delete_seconds = 60   # 群里的 /help 连同回复多少秒后自删；0 = 关掉
