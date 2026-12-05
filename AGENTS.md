@@ -329,6 +329,62 @@ cargo test -p fuyubot-tdlib --test integration --offline -- --ignored real_bot_l
     `fuyubot.host.cache` 的 `get/put/list_chats/list_groups/chat_folders` 做缓存优先，
     **不要逐资源探测**，也**不要在缓存锁里**碰 TDLib。
 
+
+67. **关键词回复统一走宿主**：插件在 `start()` 里经 `fuyubot.host.keywords` 的 `register` 登记
+    `{keyword, match?, case_sensitive?, description?, role?, scopes?, hidden?, priority?}`
+    （`match` = `exact`（默认）/ `contains` / `prefix` / `suffix` / `glob`，`*` 任意串、`?` 单字符；
+    默认**不区分大小写**，Unicode 折叠）。宿主在管线里**统一匹配**，命中后发一条 `keyword` 事件，
+    负载 = **原始 `updateNewMessage` 原样 + `keyword` 字段**（命中的条目 JSON），
+    并且只发给**登记它的那个插件**（`emit_scoped`）。回复用 `fuyubot.host.keyword` 的 `reply`
+    （Rust 侧 `Keyword::reply_then`）——**与命令回复是同一个实现**（`HostRuntime::trigger_reply`）：
+    bot 账户 / user 账户里白名单用户触发 → `sendMessage` + `reply_to`；user 账户**自己**发的
+    触发消息 → 编辑原消息（文本 `editMessageText`、富媒体 `editMessageMedia`）；ephemeral 规则同命令。
+    `role` / `scopes` 默认值与 `[command].whitelist` / `whitelist_only` / `[roles]` 规则**全部复用命令那套**。
+    同一条关键词（`match` + 关键词 + 大小写规则 拼出的 id）只允许原 owner 更新，别的 owner 登记被拒。
+    **关键词从不挡消息**：命中的消息照样走完中间件与两条通道，只是额外多一条定向事件；
+    **命令消息不参与关键词匹配**（只有 `Gate::Pass` 才匹配）。宿主自己发出的回复按
+    `(chat_id, text)` 记指纹，出站更新不再触发——否则 user 账户的自动回复会自己触发自己。
+    **机器人发的消息不触发关键词**：发送者在缓存里是 `userTypeBot` 就直接跳过
+    （缓存里没有就按不是 bot 放行，不许因为不知道就吞触发）——两个 bot 互相命中对方的输出
+    会无限自激。白名单不能把它放回来。
+    触发上下文与命令共用 `TriggerMeta`（`crates/fuyubot-loader/src/trigger.rs`），所以「编辑还是发新消息」
+    只有一处判定。
+
+68. **内联消息（inline mode）由宿主派发、聚合后才发**：插件经 `fuyubot.host.inline` 的
+    `register` 登记 `{id?, description?, pattern?, match?, case_sensitive?}`（`pattern` 缺省 =
+    认领全部查询）。宿主把 `updateNewInlineQuery` 按 `pattern` 派给认领的插件（事件
+    `inlineQuery`，负载 = 原始更新 + `handler` / `handlers`；同一归属只派一条事件），
+    **等所有被派到的归属都回答**（同一个归属
+    登记多个处理器也只算一票）才把各家的结果**合并成一条** `answerInlineQuery` 发出去；
+    到 `[inline].timeout_ms`（默认 1500ms、上限 10000ms）还没齐，就按
+    `[inline].partial_on_timeout`（默认 true）决定「发已到的部分」还是「整条作废」。
+    **不能先答先赢**：TDLib 一次查询只认一条回答，先到先发等于把慢插件的结果丢掉。
+    合并规则：结果按**派发顺序**拼（每条记住自己的归属）、`cache_time` 取最小、
+    `next_offset` 取第一个非空（多插件各自翻页**不会**合并，宿主会告警）、`is_personal`
+    任一为真、`button` 取第一个非空。`answer` 返回 `{"ok":true,"sent":true}`（已发出）
+    或 `{"ok":true,"pending":true,"remaining":n,"waiting_for":[…]}`（还在等别人）；
+    **窗口关闭后的回答返回明确错误**（不静默丢）——插件要么提前答，要么调大 `timeout_ms`。
+    聚合窗口最多 64 条、同一条查询号重新派发会替换旧窗口；插件卸载时宿主把它的票摘掉并**立刻收摊**。
+    `updateNewChosenInlineResult`（事件 `inlineChosenResult`）按 `result_id`、
+    `updateNewInlineCallbackQuery`（事件 `inlineCallbackQuery`）按 `inline_message_id`
+    路由回**回答它的插件**；查不到归属（插件重启过、旧内联消息）就**全局**发，不吞事件。
+    每条结果必须有非空字符串 `id`（选中 / 按钮回调的路由键）；结果 id 跨插件重复会告警
+    （只派给最新的那个）。编辑已发出的内联消息走 `edit`（按负载形状选
+    `editInlineMessageText` / `editInlineMessageMedia` / `editInlineMessageReplyMarkup`）。
+    内联模式只有 **bot** 能用（BotFather 里要开 `is_inline`），user 账户收不到
+    `updateNewInlineQuery`。路由表（`result_id` / `inline_message_id` → 归属）在
+    `InlineState`，FIFO 上限 256、**不持久**；插件卸载按 owner 清空。
+
+69. **群里的 `/help` 会自删**：从**触发那一刻**算起，`auto_delete_seconds`
+    （`[plugin.fuyubot.help]`，默认 60，`0` = 关）秒后把**这条回复和触发它的命令**
+    一起删掉（`deleteMessages(revoke = true)`）。删除**一条一条发**：混在一起的请求里
+    删不动的那条（机器人没有删别人消息的权限）会把另一条顶掉。只对**群 / 超级群**生效——
+    私聊是主人翻着看的说明书、频道里删命令等于删一条历史，两者都不删；ephemeral 消息
+    API 不提供删除，`id == 0`（离线 / 回放合成）也不能拿去发请求，整体跳过。
+    user 账户自己触发时回复是**编辑**原命令，两者是同一条消息，只删一次。
+    等待在回复线程里跑，**`stop()` 必须先置位信号再 join**（`Condvar`）：否则卸载会干等
+    满一分钟才返回，而插件是动态库，卸载之后线程还在跑库里的代码就是 UB。
+
 ## 文档
 
 公开文档只在**文档站**（`FuyuBot-Docs/content/docs/**`）；改 ABI / CLI / 行为时同步那边。

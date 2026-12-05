@@ -183,6 +183,36 @@ user 账户下 `/xxx` 始终不交给插件（自己发的也不认），即使�
 TDLib 的最终 `Message`。被拦下的命令仍然出现在 `update` 通用通道里，只是不会进入
 `updateNewMessage` 命令通道。
 
+**关键词回复**：插件在 `start()` 里经 `fuyubot.host.keywords` 登记关键词
+（`{keyword, match?, case_sensitive?, description?, role?, scopes?, hidden?, priority?}`，
+`match` = `exact`（默认）/ `contains` / `prefix` / `suffix` / `glob`，默认不区分大小写），
+宿主在管线里统一匹配，命中后只把**那一条**推给登记它的插件（事件 `keyword`，
+负载 = 原始更新 + `keyword` 字段）。插件用 `on_keyword` 收、用 `Keyword::reply_then` 回——
+回复方式与命令**完全一致**：user 账户自己发的触发消息编辑原消息，bot / 白名单用户触发发新消息。
+`role` / `scopes` 与白名单规则和命令共用；关键词**从不挡消息**，只是额外多一条定向事件，
+命令消息也不参与关键词匹配。**机器人发的消息也不参与匹配**（缓存里 `user.type` 是
+`userTypeBot` 就跳过，查不到按不是 bot 放行），免得两个 bot 互相触发个没完。
+
+**内联消息（inline mode）**：bot 经 `fuyubot.host.inline` 登记处理器（`{id?, pattern?, match?}`），
+用户在任意会话里 `@bot 查询` 时，宿主把 `updateNewInlineQuery` 派给认领的插件
+（事件 `inlineQuery`）。**多插件的结果会合并**：宿主等所有被派到的插件都回答
+（或到 `[inline].timeout_ms` 的期限，默认 1500ms）才发**一条** `answerInlineQuery`——
+慢的插件由 `[inline].partial_on_timeout` 决定是「先发已到的部分」还是「整条作废」，
+晚到的回答会收到明确错误。合并规则：结果按派发顺序拼、`cache_time` 取最小、
+`next_offset` 取第一个非空、`is_personal` 任一为真、`button` 取第一个非空。
+插件用 `InlineQuery::answer` 交结果（`inline_article` 构造「文章 + 文本」结果）、
+`on_inline_chosen` 知道用户选了哪条、`on_inline_callback` 收内联消息上按钮的回调、
+`edit_inline_message_text` 改已经发出去的内联消息；`result_id` / `inline_message_id`
+由宿主路由回回答它的插件。内联模式需要在 BotFather 里给 bot 打开（只有 bot 账户有内联查询）。
+
+配置里可以调：
+
+```toml
+[inline]
+timeout_ms = 1500          # 等插件回答的上限（0 = 不额外等；上限 10000）
+partial_on_timeout = true  # 到期限没答齐：true = 发已到的部分；false = 这次查询作废
+```
+
 ### 插件自己的配置段
 
 每个插件可以在 `[plugin.<插件名>]` 下放自己的配置（键值任意、可嵌套）。插件名是点分的，
@@ -242,6 +272,7 @@ fuyubot plugin install <插件工程目录> --plugin-dir <插件目录>
 | [FuyuBot-for-Android](https://github.com/CatMoeCircle/FuyuBot-for-Android) | Android 图形客户端（fuyuTD）：Kotlin + Compose 壳，内核随 APK 内置 |
 | [架构与数据流](https://catmoecircle.github.io/FuyuBot-docs/docs/dev/architecture/) | 内核、更新管线、绑定层与数据流 |
 | [调用 TDLib](https://catmoecircle.github.io/FuyuBot-docs/docs/plugin/tdlib/) | `td_invoke`、响应通道、`fuyubot-simplify` 全量对照 |
+| [插件开发技能](https://catmoecircle.github.io/FuyuBot-docs/docs/plugin/skill/) | 给 AI Agent 的 `SKILL.md`：普通版放进 `.agents/skills`，DSH 里装成 `/fuyubot-plugin-dev` |
 
 ## 从源码构建
 
