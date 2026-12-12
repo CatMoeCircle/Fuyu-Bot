@@ -4486,6 +4486,7 @@ mod tests {
         assert_eq!(formatted["text"], json!("图注"));
     }
 
+    #[test]
     fn formatted_text_comes_from_tdlib_or_falls_back_to_plain() {
         let text = Text::markdown("**hi**");
         let parsed = json!({
