@@ -22,8 +22,6 @@
 //!   带上 `inputMessageRichMessage`。本模块的 `send_rich_message` / `edit_rich_message`
 //!   只是把这对组合包成人话，方法名不是 TDLib 的方法名。
 
-use std::time::{Duration, Instant};
-
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -715,7 +713,7 @@ impl RichMessageParams {
             topic_id: None,
             reply_markup: Vec::new(),
             clear_draft: false,
-            timeout_ms: 30_000,
+            timeout_ms: crate::WAIT_FOREVER_MS,
         }
     }
 
@@ -792,17 +790,17 @@ impl Simplify {
             return Err(SimplifyError::EmptyRichMessage);
         }
         let payload = rich_send_params(chat_id, params);
+        let deadline = crate::deadline_after(params.timeout_ms);
+        // 结局订阅必须先挂：响应回来之前消息就可能已经发完，结局只发一次。
+        let watch = crate::OutcomeWatch::new(self.host());
         let request_id = self
             .host()
             .td_invoke_simplified(crate::td_api::SendMessage::METHOD, &payload.to_string())?;
-        let deadline = Instant::now() + Duration::from_millis(params.timeout_ms);
         let pending = self.await_response(request_id, deadline, params.timeout_ms)?;
-        self.await_outcome(
-            chat_id,
-            pending.get("id").and_then(Value::as_i64),
-            deadline,
-            params.timeout_ms,
-        )
+        let Some(old_message_id) = pending.get("id").and_then(Value::as_i64) else {
+            return Err(SimplifyError::Timeout(params.timeout_ms));
+        };
+        self.outcome_of(chat_id, &watch, old_message_id, deadline, params.timeout_ms)
     }
 
     /// [`send_rich_message`](Self::send_rich_message) 的异步版：不阻塞，结局走闭包。
@@ -842,7 +840,7 @@ impl Simplify {
             .td_invoke_simplified(crate::td_api::EditMessageText::METHOD, &payload.to_string())?;
         self.await_response(
             request_id,
-            Instant::now() + Duration::from_millis(params.timeout_ms),
+            crate::deadline_after(params.timeout_ms),
             params.timeout_ms,
         )
     }
