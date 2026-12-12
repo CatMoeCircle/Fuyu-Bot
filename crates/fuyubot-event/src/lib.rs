@@ -2,8 +2,10 @@
 //!
 //! 只依赖 `fuyubot-core`（拿 `Context` 与 `Effect`），不认识 Telegram，也不认识工具与中间件。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::ffi::CString;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use fuyubot_core::{Context, Effect};
 use serde_json::Value;
@@ -14,6 +16,97 @@ pub type Payload = Value;
 /// 订阅回调。返回 `Err` 不 panic，由 [`EventBus::emit`] 决定怎么处理。
 pub type Callback = Arc<dyn Fn(&Payload) -> fuyubot_core::Result<()> + Send + Sync>;
 
+/// 一次广播的**共享文本**：同一条负载在本次 `emit` 里只编码一遍。
+///
+/// 为什么要有它：桥到插件的回调拿的是 `payload_json` 字符串（ABI 就这么定的），
+/// 以前每个订阅者各做一次 `payload.to_string()`——一条更新被 N 个插件订阅就是 N 次
+/// 序列化，还各占一份内存。编码结果对同一条负载是确定的，所以整次广播共用一份。
+///
+/// 句柄由 [`shared_payload_text`] 取：命中的是**正在广播的那一条**才复用；
+/// 别的负载（回调里顺手 `emit` 的另一条事件）照常自己编码。
+pub struct Broadcast {
+    /// 正在广播的那条负载的地址。**只用来认身份**，不靠它取数据——
+    /// 数据在 `text` 第一次编码时就拷进去了。
+    payload: *const Payload,
+    /// 编码结果。第一次问的时候填，之后整次广播共用。
+    text: OnceLock<CString>,
+}
+
+thread_local! {
+    /// 当前线程正在广播的那几条。广播是**同线程、可嵌套**的（回调里再 `emit`），所以按栈存。
+    static CURRENT_BROADCAST: RefCell<Vec<Arc<Broadcast>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 往当前线程的广播栈里压一层，出作用域自动弹。
+struct BroadcastGuard;
+
+impl BroadcastGuard {
+    fn install() -> Self {
+        Self
+    }
+}
+
+impl Drop for BroadcastGuard {
+    fn drop(&mut self) {
+        CURRENT_BROADCAST.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+impl Broadcast {
+    fn new(payload: &Payload) -> Arc<Self> {
+        Arc::new(Self {
+            payload: payload as *const Payload,
+            text: OnceLock::new(),
+        })
+    }
+
+    /// 这条负载的 NUL 结尾文本；第一次问的时候编码，之后整次广播共用。
+    ///
+    /// 含 NUL 字节时返回 `None`（JSON 文本里不会有，但 `CString` 不收）。
+    fn text(&self) -> Option<&CString> {
+        if self.text.get().is_none() {
+            // SAFETY: 广播期间 `payload` 由 `emit` 的栈帧持有；`emit` 拿的是 `&Payload`，
+            // 广播期间不会有人再给它一个 `&mut`（Rust 的借用规则保证）。
+            let payload = unsafe { &*self.payload };
+            let _ = self.text.set(CString::new(payload.to_string()).ok()?);
+        }
+        self.text.get()
+    }
+}
+
+/// 把一次广播压进当前线程的栈：**整次广播只序列化一遍**，之后每个订阅者共用。
+///
+/// 返回的守卫一出作用域就出栈（嵌套广播各压各的）。
+pub fn broadcast(payload: &Payload) -> BroadcastHandle {
+    CURRENT_BROADCAST.with(|stack| stack.borrow_mut().push(Broadcast::new(payload)));
+    BroadcastHandle {
+        _guard: BroadcastGuard::install(),
+    }
+}
+
+/// [`broadcast`] 的句柄：`drop` 即出栈。
+pub struct BroadcastHandle {
+    _guard: BroadcastGuard,
+}
+
+/// 回调要的负载文本：**正在广播的那一条**就直接拿共享副本（整次广播只编码一次），
+/// 否则（例如回调里发别的负载）返回 `None`，调用方自己编码。
+///
+/// 返回的指针活到本次广播结束——比 ABI 承诺的「下一次宿主调用之前」更久。
+pub fn shared_payload_text(payload: &Payload) -> Option<*const std::ffi::c_char> {
+    let shared = CURRENT_BROADCAST.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .rev()
+            .find(|broadcast| broadcast.payload == payload as *const Payload)
+            .cloned()
+    });
+    // `Arc` 留到指针取出来为止：真正保活的是广播栈，它活到本次 `emit` 结束。
+    shared?.text().map(|text| text.as_ptr())
+}
 /// 订阅标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SubscriptionId(u64);
@@ -200,6 +293,9 @@ impl EventBus {
         // 拿一份快照（命中缓存时只是一次 HashMap 查找 + 一次 Arc 克隆），
         // 然后在锁**外面**跑回调——回调里再 `on` / `emit` / `off` 都不会自锁。
         let snapshot = self.snapshot(event_type);
+        // 这条负载的文本**整次广播只编码一遍**，订阅者共享同一份（见 [`shared_payload_text`]）。
+        // 以前是每个订阅者各 `to_string()` 一次：一条更新有几个插件在看就序列化几遍。
+        let _broadcast = broadcast(payload);
         let mut called = 0;
         for subscription in snapshot.iter() {
             let scoped =
@@ -428,6 +524,36 @@ mod tests {
 
         // 表空了之后快照也要摘掉：不留旧回调，也不留空条目。
         assert_eq!(bus.emit("notice", &json!({})).unwrap(), 0);
+    }
+
+    /// 一次广播里，所有订阅者拿到的必须是**同一份**编码结果（整次广播只序列化一遍）。
+    #[test]
+    fn one_broadcast_encodes_the_payload_once_for_every_subscriber() {
+        let bus = EventBus::new();
+        let pointers = Arc::new(Mutex::new(Vec::new()));
+
+        // 句柄要留住：drop 就是退订。
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let pointers = Arc::clone(&pointers);
+            handles.push(bus.on("notice", None, move |payload| {
+                let text = shared_payload_text(payload).expect("广播中的负载必须有共享文本");
+                // SAFETY: 指针活到本次广播结束，这里立刻读。
+                let text = unsafe { std::ffi::CStr::from_ptr(text) };
+                assert_eq!(text.to_str().unwrap(), r#"{"text":"hi"}"#);
+                pointers.lock().unwrap().push(text.as_ptr() as usize);
+                Ok(())
+            }));
+        }
+
+        bus.emit("notice", &json!({ "text": "hi" })).unwrap();
+        drop(handles);
+        let pointers = pointers.lock().unwrap();
+        assert_eq!(pointers.len(), 3);
+        assert!(
+            pointers.windows(2).all(|pair| pair[0] == pair[1]),
+            "整次广播只该编码一次：{pointers:?}"
+        );
     }
 
     #[test]
