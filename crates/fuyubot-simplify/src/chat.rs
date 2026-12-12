@@ -15,8 +15,6 @@
 //! 请求一律经 [`HostApi::td_invoke_simplified`](fuyubot_abi::HostApi::td_invoke_simplified)
 //! 发出，返回的仍是 TDLib 原始 JSON——本模块只简化输入。
 
-use std::time::{Duration, Instant};
-
 use fuyubot_abi::{HostApi, LogLevel};
 use serde_json::{Map, Value, json};
 
@@ -224,7 +222,7 @@ impl Default for ForwardParams {
             topic_id: None,
             send_copy: false,
             remove_caption: false,
-            timeout_ms: crate::DEFAULT_TIMEOUT_MS,
+            timeout_ms: crate::WAIT_FOREVER_MS,
         }
     }
 }
@@ -689,7 +687,7 @@ impl Simplify {
             .td_invoke_simplified(crate::td_api::ForwardMessages::METHOD, &payload)?;
         let response = self.await_response(
             request,
-            Instant::now() + Duration::from_millis(params.timeout_ms),
+            crate::deadline_after(params.timeout_ms),
             params.timeout_ms,
         )?;
         Ok(crate::pending_messages(&response))
@@ -849,12 +847,8 @@ impl Simplify {
         let request = self
             .host()
             .td_invoke_simplified(method, &payload.to_string())?;
-        self.await_response(
-            request,
-            Instant::now() + Duration::from_millis(timeout_ms),
-            timeout_ms,
-        )
-        .map(|_| ())
+        self.await_response(request, crate::deadline_after(timeout_ms), timeout_ms)
+            .map(|_| ())
     }
 
     /// 发一个想知道返回值的方法，等到响应；报错 / 超时返回 `None`。

@@ -207,6 +207,13 @@ impl std::fmt::Display for RequestId {
     }
 }
 
+/// 「**不设等待上限**」：一直等到匹配 / 结果回来，或者等待被
+/// [`HostApi::cancel_wait`] / 宿主收摊撤掉。
+///
+/// 这是 `timeout_ms` / `timeout` 这类参数的**默认值**：调用方没写就是它。
+/// `0` 仍然是「只检查当前状态、立刻返回」，两者不要混。
+pub const WAIT_FOREVER: u64 = u64::MAX;
+
 /// [`HostApiVTable::wait_for_update`] 的返回值：既报告结果也带回负载。
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1098,7 +1105,14 @@ impl HostApi {
     }
 
     /// 等一条匹配 `filter_json` 的更新。**阻塞当前线程**，直到匹配、超时或被
-    /// [`cancel_wait`](Self::cancel_wait) 取消。`timeout_ms` 为 0 表示只检查当前状态。
+    /// [`cancel_wait`](Self::cancel_wait) 取消。
+    ///
+    /// - [`WAIT_FOREVER`]（**推荐，也是各等待型 API 的默认**）：不设上限，一直等；
+    /// - `0`：只检查当前状态，立刻返回；
+    /// - 其它：等到这么多毫秒为止。
+    ///
+    /// 不设上限并不等于「永远卡住」：插件卸载 / 作用域撤销时宿主会把还在等的等待位
+    /// 一并放掉（[`cancel_wait`](Self::cancel_wait) 语义），返回 `did_match() == false`。
     ///
     /// ⚠️ 这是**底层阻塞原语**，不是插件作者的首选：Rust 插件用
     /// [`ResponseRouter::wait_for_update`]（可 `await`、可取消）；同步上下文再用这个。

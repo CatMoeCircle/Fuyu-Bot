@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdminRight, DEFAULT_TIMEOUT_MS, ParseMode, Result as SimplifyResult, Simplify, SimplifyError,
-    Text, remaining_ms,
+    AdminRight, OutcomeWatch, ParseMode, Result as SimplifyResult, Simplify, SimplifyError, Text,
+    WAIT_FOREVER_MS, deadline_after, remaining_ms,
 };
 
 /// 操作名在 op JSON 里的键。与 `fuyubot_abi::SIMPLIFY_OP_KEY` 是同一个值。
@@ -247,13 +247,17 @@ fn send_message(simplify: &Simplify, args: &Map<String, Value>) -> OpOutcome {
     let mut payload = passthrough(args);
     format_fields(&mut payload, simplify);
 
+    let deadline = deadline_after(timeout_ms);
+    // 结局订阅必须先挂：响应回来之前消息就可能已经发完，结局只发一次。
+    let watch = OutcomeWatch::new(simplify.host());
     let request = simplify
         .host()
         .td_invoke_simplified(crate::td_api::SendMessage::METHOD, &payload.to_string())?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let pending = simplify.await_response(request, deadline, timeout_ms)?;
-    let old_message_id = pending.get("id").and_then(Value::as_i64);
-    done(simplify.await_outcome(chat_id, old_message_id, deadline, timeout_ms))
+    let Some(old_message_id) = pending.get("id").and_then(Value::as_i64) else {
+        return Err(OpError::from(SimplifyError::Timeout(timeout_ms)));
+    };
+    done(simplify.outcome_of(chat_id, &watch, old_message_id, deadline, timeout_ms))
 }
 
 /// `sendMessageAlbum`：整组一个预算，逐项等结局，任一项失败即返回。
@@ -263,11 +267,13 @@ fn send_message_album(simplify: &Simplify, args: &Map<String, Value>) -> OpOutco
     let mut payload = passthrough(args);
     format_fields(&mut payload, simplify);
 
+    let deadline = deadline_after(timeout_ms);
+    // 整组一个订阅、挂在请求之前：每一项的结局按「谁先传完谁先回」到，先到的必须有人接着。
+    let watch = OutcomeWatch::new(simplify.host());
     let request = simplify.host().td_invoke_simplified(
         crate::td_api::SendMessageAlbum::METHOD,
         &payload.to_string(),
     )?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let response = simplify.await_response(request, deadline, timeout_ms)?;
     let ids: Vec<Option<i64>> = crate::pending_messages(&response)
         .iter()
@@ -280,9 +286,10 @@ fn send_message_album(simplify: &Simplify, args: &Map<String, Value>) -> OpOutco
             simplify.cancel_sending(chat_id, ids[index..].iter().flatten());
             return Err(OpError::from(SimplifyError::Timeout(timeout_ms)));
         };
-        messages.push(simplify.await_outcome(
+        messages.push(simplify.outcome_of(
             chat_id,
-            Some(old_message_id),
+            &watch,
+            old_message_id,
             deadline,
             timeout_ms,
         )?);
@@ -298,11 +305,7 @@ fn edit(method: &str, simplify: &Simplify, args: &Map<String, Value>) -> OpOutco
     let request = simplify
         .host()
         .td_invoke_simplified(method, &payload.to_string())?;
-    done(simplify.await_response(
-        request,
-        Instant::now() + Duration::from_millis(timeout_ms),
-        timeout_ms,
-    ))
+    done(simplify.await_response(request, deadline_after(timeout_ms), timeout_ms))
 }
 
 /// `forwardMessages`：等响应，返回那一组（还没发完的）临时消息。
@@ -330,11 +333,7 @@ fn forward_messages(simplify: &Simplify, args: &Map<String, Value>) -> OpOutcome
     let request = simplify
         .host()
         .td_invoke_simplified(crate::td_api::ForwardMessages::METHOD, &payload.to_string())?;
-    let response = simplify.await_response(
-        request,
-        Instant::now() + Duration::from_millis(timeout_ms),
-        timeout_ms,
-    )?;
+    let response = simplify.await_response(request, deadline_after(timeout_ms), timeout_ms)?;
     Ok(Value::Array(crate::pending_messages(&response)))
 }
 
@@ -412,11 +411,7 @@ fn reaction(simplify: &Simplify, op: &str, args: &Map<String, Value>) -> OpOutco
     let request = simplify
         .host()
         .td_invoke_simplified(method, &payload.to_string())?;
-    done(simplify.await_response(
-        request,
-        Instant::now() + Duration::from_millis(timeout_ms),
-        timeout_ms,
-    ))
+    done(simplify.await_response(request, deadline_after(timeout_ms), timeout_ms))
 }
 
 /// 通用逃生舱：`args.request` 是**完整**的 TDLib 请求 JSON，发 + 等响应。
@@ -431,11 +426,7 @@ fn invoke(simplify: &Simplify, args: &Map<String, Value>) -> OpOutcome {
     })?;
     let timeout_ms = timeout_of(args);
     let id = simplify.host().td_invoke(&request.to_string())?;
-    done(simplify.await_response(
-        id,
-        Instant::now() + Duration::from_millis(timeout_ms),
-        timeout_ms,
-    ))
+    done(simplify.await_response(id, deadline_after(timeout_ms), timeout_ms))
 }
 
 /// `downloadFile`：发 + 等响应，再等到 `updateFile` 报下载完成，返回最终的 `file`。
@@ -448,11 +439,7 @@ fn download_file(simplify: &Simplify, args: &Map<String, Value>) -> OpOutcome {
     let request = simplify
         .host()
         .td_invoke_simplified(crate::td_api::DownloadFile::METHOD, &payload.to_string())?;
-    simplify.await_response(
-        request,
-        Instant::now() + Duration::from_millis(timeout_ms),
-        timeout_ms,
-    )?;
+    simplify.await_response(request, deadline_after(timeout_ms), timeout_ms)?;
 
     // `updateFile` 的 file id 在 `file.id`，不是顶层。
     let filter = json!({
@@ -536,10 +523,13 @@ fn set(payload: &mut Value, key: &str, value: Value) {
     }
 }
 
+/// `timeout_ms` 的取值：**调用方不写就一直等**（[`WAIT_FOREVER_MS`]）。
+///
+/// 不设默认上限是刻意的：网络环境是调用方那边的事，慢不等于出错。写了就按写的来。
 fn timeout_of(args: &Map<String, Value>) -> u64 {
     args.get("timeout_ms")
         .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .unwrap_or(WAIT_FOREVER_MS)
 }
 
 fn required_i64(args: &Map<String, Value>, key: &str) -> std::result::Result<i64, OpError> {

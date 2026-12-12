@@ -140,6 +140,9 @@ impl Drop for LoadedPlugin {
                 self.owner
             );
         }
+        // 先放掉这个插件名下还在等的 `wait_for_update`：等待默认**不设上限**，
+        // 而 `plugin_stop` 里会 join 那些等待线程——不先放就是死等，库卸不掉。
+        self._runtime.release_owner_waiters(self.owner);
         if let Some(stop) = self.stop.take() {
             // SAFETY: handle 来自本插件的 plugin_init，且 ABI 版本已经校验过。
             unsafe { stop(self.handle) };
