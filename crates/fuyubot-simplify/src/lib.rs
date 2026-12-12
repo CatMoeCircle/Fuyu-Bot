@@ -43,10 +43,14 @@
 //! TDLib 是异步的，本 crate 把等待**收进方法里**：调用方拿到的是结果，不是请求号。
 //!
 //! - **发送类**（`send_message` / `send_message_album` / `send_rich_message`）：
-//!   先等响应拿到临时消息，再等那条消息的**结局**——`updateMessageSendSucceeded`
-//!   给最终消息，`updateMessageSendFailed` 变成 [`SimplifyError::SendFailed`]。
-//!   超时则先 `deleteMessages(revoke = true)` 撤回还没发出的消息，再返回
-//!   [`SimplifyError::Timeout`]。
+//!   **先挂结局订阅、再发请求**，然后先等响应拿到临时消息、再取那条消息的**结局**——
+//!   `updateMessageSendSucceeded` 给最终消息，`updateMessageSendFailed` 变成
+//!   [`SimplifyError::SendFailed`]。订阅必须先挂：结局每条消息只发一次，且是
+//!   「谁先传完谁先回」，先到的没人接着就永远丢了（相册「通常都失败」就是这么来的）。
+//! - **默认不设等待上限**（[`WAIT_FOREVER_MS`]）：调用方不写 `timeout_ms` 就一直等。
+//!   网络慢不等于出错，一个拍出来的 30 秒只会把还在传的相册判成失败再去撤回。
+//!   写了 `timeout_ms` 才截断，那时超时先 `deleteMessages(revoke = true)` 撤回
+//!   还没发出的消息，再返回 [`SimplifyError::Timeout`]。
 //! - **其余方法**（`edit_*` / `delete_message` / `answer_callback_query`）：结果就是
 //!   **响应**（事件类型 [`RESPONSE_EVENT`]，只发给发起请求的那个插件）——`Message`
 //!   或 `ok` 是成功，`@type == "error"` 变成 [`SimplifyError::Tdlib`]。
@@ -84,12 +88,14 @@
 //! 调用方拿到 `Value` 之后可以直接 `serde_json::from_value::<td_api::Message>(…)`，
 //! 有完整的字段文档与编辑器补全，不必自己拼裸 JSON 结构。
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use fuyubot_abi::{
     FILTER_EVENT_TYPE_KEY, HostApi, RESPONSE_EVENT, RequestId, SubscriptionHandle, UPDATE_EVENT,
-    WaitHandle,
+    WAIT_FOREVER, WaitHandle,
 };
 use serde_json::{Map, Value, json};
 
@@ -165,8 +171,125 @@ pub enum SimplifyError {
 
 type Result<T> = std::result::Result<T, SimplifyError>;
 
-/// 等待的默认上限（各参数结构体的 `timeout_ms` 初值）。
-pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// **不设等待上限**：一直等到结果回来（或等待被宿主取消）。
+///
+/// 这是各参数结构体 `timeout_ms` 的**默认值**——**调用方不写就一直等**。
+/// 理由：网络环境是调用方（插件作者 / 用户）那边的事，慢不一定是有病；
+/// 一个拍出来的 30 秒上限只会把「还在传的相册」判成失败再去撤回。
+/// 真要上限就自己写 `timeout_ms`，写了就按写的来。
+pub const WAIT_FOREVER_MS: u64 = WAIT_FOREVER;
+
+/// 把 `timeout_ms` 换成截止时刻：[`WAIT_FOREVER_MS`] → `None`（不设上限）。
+///
+/// `0` 仍然是「只检查当前状态、立刻返回」——它与「一直等」是相反的两件事。
+fn deadline_after(timeout_ms: u64) -> Option<Instant> {
+    (timeout_ms != WAIT_FOREVER_MS).then(|| Instant::now() + Duration::from_millis(timeout_ms))
+}
+
+/// 一次发送的**结局收集器**：订阅在请求发出**之前**就挂上。
+///
+/// ## 为什么必须提前订阅
+///
+/// `updateMessageSendSucceeded` / `updateMessageSendFailed` 每条临时消息**只发一次**，
+/// 而到达顺序是「谁先传完谁先回」。以前是拿到 `Messages` 响应**之后**才逐项
+/// `wait_for_update`：前面几项的结局很可能在等待开始之前就到了——那时没人订阅，
+/// 更新直接丢掉，于是只能等满整个预算、报超时、再把**已经发出去**的消息撤掉。
+///
+/// 相册「通常都会失败」正是这么来的：磁盘上的图传得快，第 2、3 项在第 1 项
+/// 等完之前就成功了，而它们的结局没人接着。
+///
+/// 现在改成：**先挂订阅，再发请求**；结局一进来就按 `old_message_id` 记下来，
+/// 之后按 id 取，先后顺序无所谓。
+pub struct OutcomeWatch {
+    host: HostApi,
+    handle: SubscriptionHandle,
+    /// `old_message_id` → 那条结局更新；外层的 `Condvar` 负责叫醒等待者。
+    seen: Box<Arc<(Mutex<HashMap<i64, Value>>, Condvar)>>,
+}
+
+impl OutcomeWatch {
+    /// 挂上「发送结局」订阅。**必须在发请求之前调**，否则会漏掉先到的结局。
+    pub fn new(host: HostApi) -> Self {
+        let seen: Arc<(Mutex<HashMap<i64, Value>>, Condvar)> = Arc::default();
+        // 递给 ABI 的是 `Arc` 内部那个地方的地址：本结构体活着它就稳定。
+        let user_data = Arc::as_ptr(&seen).cast_mut().cast::<c_void>();
+        let handle = host.on(UPDATE_EVENT, None, collect_outcome, user_data);
+        Self {
+            host,
+            handle,
+            seen: Box::new(seen),
+        }
+    }
+
+    /// 等某个临时消息 id 的**结局**：成功 / 失败两条更新都认。
+    ///
+    /// `deadline` 为 `None` 表示一直等（默认），`Some` 时到点返回 `None`。
+    /// 已经先到的结局直接从表里取——不存在「等晚了就没了」。
+    pub fn wait(&self, old_message_id: i64, deadline: Option<Instant>) -> Option<Value> {
+        let (lock, condvar) = &**self.seen;
+        let mut seen = lock.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(update) = seen.remove(&old_message_id) {
+                return Some(update);
+            }
+            seen = match deadline {
+                None => condvar
+                    .wait(seen)
+                    .unwrap_or_else(|error| error.into_inner()),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    condvar
+                        .wait_timeout(seen, deadline - now)
+                        .unwrap_or_else(|error| error.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+}
+
+impl Drop for OutcomeWatch {
+    fn drop(&mut self) {
+        if self.handle.is_valid() {
+            self.host.off(self.handle);
+        }
+    }
+}
+
+/// 结局订阅的 C 回调：只收「发送成功 / 失败」两类，按 `old_message_id` 记下来。
+extern "C-unwind" fn collect_outcome(user_data: *mut c_void, payload: *const c_char) -> i32 {
+    if user_data.is_null() || payload.is_null() {
+        return 0;
+    }
+    // SAFETY: `user_data` 是 `OutcomeWatch::new` 里那个 `Arc`；订阅活得比它短（Drop 里退订）。
+    let seen = unsafe { &*(user_data as *const (Mutex<HashMap<i64, Value>>, Condvar)) };
+    // SAFETY: 宿主保证 payload 是 NUL 结尾的临时字符串，这里立刻解析。
+    let text = unsafe { CStr::from_ptr(payload) }.to_string_lossy();
+    let Ok(update) = serde_json::from_str::<Value>(&text) else {
+        return 0;
+    };
+    let Some(old_message_id) = send_outcome_id(&update) else {
+        return 0;
+    };
+    seen.0
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(old_message_id, update);
+    seen.1.notify_all();
+    0
+}
+
+/// 这条更新是不是「发送结局」：是的话返回它对应的临时消息 id。
+fn send_outcome_id(update: &Value) -> Option<i64> {
+    match update.get("@type").and_then(Value::as_str)? {
+        "updateMessageSendSucceeded" | "updateMessageSendFailed" => {}
+        _ => return None,
+    }
+    update.get("old_message_id").and_then(Value::as_i64)
+}
 
 /// 一条 `@type == "error"` 的响应 → 错误（`code` / `message` 都在顶层）。
 fn as_tdlib_error(error: &Value) -> SimplifyError {
@@ -323,9 +446,22 @@ pub fn parse_text_request(text: &Text) -> Option<Value> {
 ///
 /// 拿不到（没接 TDLib / 超时 / TDLib 报错 / 回了个别的东西）就**退回纯文本**：
 /// 一条 Markdown 写错的文本不该让整条消息发不出去。
+/// 剥掉 TDLib 在响应里回显的传输层标记（`@extra`）。
+///
+/// `formattedText` 只有 `text` + `entities` 两个字段。带上 `@extra` 再塞进
+/// `inputMessagePhoto.caption` 之类的输入结构时，TDLib 判为非法：
+/// `400: Invalid message content specified`（内联消息编辑就这么挂过）。
+pub fn strip_transport_marker(value: &Value) -> Value {
+    let mut value = value.clone();
+    if let Value::Object(object) = &mut value {
+        object.remove("@extra");
+    }
+    value
+}
+
 pub fn formatted_from(text: &Text, response: Option<&Value>) -> Value {
     match response {
-        Some(value) if is_formatted_text(Some(value)) => value.clone(),
+        Some(value) if is_formatted_text(Some(value)) => strip_transport_marker(value),
         _ => plain_text(text),
     }
 }
@@ -357,7 +493,8 @@ fn formatted_with_warn(text: &Text, response: Option<&Value>) -> (Value, Option<
         );
     };
     if is_formatted_text(Some(value)) {
-        return (value.clone(), None);
+        // 同样要剥掉 `@extra`（见 `formatted_from`）。
+        return (strip_transport_marker(value), None);
     }
     if value.get("@type").and_then(Value::as_str) == Some("error") {
         let code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
@@ -1588,7 +1725,7 @@ impl Default for SendMessageParams {
             topic_id: None,
             reply_markup: Vec::new(),
             link_preview: None,
-            timeout_ms: 30_000,
+            timeout_ms: WAIT_FOREVER_MS,
         }
     }
 }
@@ -1619,7 +1756,7 @@ impl Default for SendAlbumParams {
             caption: None,
             reply_to_message_id: None,
             topic_id: None,
-            timeout_ms: 30_000,
+            timeout_ms: WAIT_FOREVER_MS,
         }
     }
 }
@@ -1640,7 +1777,7 @@ impl Default for EditTextParams {
             text: None,
             link_preview: None,
             reply_markup: Vec::new(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout_ms: WAIT_FOREVER_MS,
         }
     }
 }
@@ -1658,7 +1795,7 @@ impl Default for EditCaptionParams {
         Self {
             text: None,
             reply_markup: Vec::new(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout_ms: WAIT_FOREVER_MS,
         }
     }
 }
@@ -1678,7 +1815,7 @@ impl Default for EditMediaParams {
             text: None,
             media: None,
             reply_markup: Vec::new(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout_ms: WAIT_FOREVER_MS,
         }
     }
 }
@@ -2871,7 +3008,7 @@ impl InlineCallbackQuery {
     ///
     /// ⚠️ **阻塞**等响应；回调里请用 [`Self::answer_then`]。
     pub fn answer(&self, host: HostApi, text: Option<&str>, show_alert: bool) -> Result<()> {
-        Simplify::new(host).answer_callback_query(self.id, text, show_alert, DEFAULT_TIMEOUT_MS)
+        Simplify::new(host).answer_callback_query(self.id, text, show_alert, WAIT_FOREVER_MS)
     }
 
     /// [`answer`](Self::answer) 的异步版。
@@ -3203,17 +3340,21 @@ impl Simplify {
             .get("chat_id")
             .and_then(Value::as_i64)
             .ok_or_else(|| SimplifyError::BadParams("sendMessage 参数缺 chat_id".to_owned()))?;
+        let deadline = deadline_after(timeout_ms);
+        // 结局订阅必须**先挂**：响应回来之前那条消息就可能已经发完，结局只发一次。
+        let watch = OutcomeWatch::new(self.host);
         let request_id = self
             .host
             .td_invoke_simplified(td_api::SendMessage::METHOD, &payload.to_string())?;
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
         // 1. 响应 = 临时消息（sendMessage = Message）
         let pending = self.await_response(request_id, deadline, timeout_ms)?;
-        let old_message_id = pending.get("id").and_then(Value::as_i64);
+        let Some(old_message_id) = pending.get("id").and_then(Value::as_i64) else {
+            return Err(SimplifyError::Timeout(timeout_ms));
+        };
 
         // 2. 这条临时消息的结局：成功 / 失败
-        self.await_outcome(chat_id, old_message_id, deadline, timeout_ms)
+        self.outcome_of(chat_id, &watch, old_message_id, deadline, timeout_ms)
     }
 
     /// 调一个「发出去就等响应」的方法（`editMessageText` / `editMessageMedia`），
@@ -3224,11 +3365,7 @@ impl Simplify {
         let request_id = self
             .host
             .td_invoke_simplified(method, &payload.to_string())?;
-        self.await_response(
-            request_id,
-            Instant::now() + Duration::from_millis(timeout_ms),
-            timeout_ms,
-        )
+        self.await_response(request_id, deadline_after(timeout_ms), timeout_ms)
     }
 
     /// 发一组相册（2–10 项，仅音频/文档/图片/视频可混）并**等到每一项的结局**。
@@ -3242,8 +3379,14 @@ impl Simplify {
     /// ⚠️ **阻塞**当前线程，回调里请用 [`send_message_album_then`](Self::send_message_album_then)。
     /// `timeout_ms` 是**整组共用**的一个预算，不是每项各等一次。
     pub fn send_message_album(&self, chat_id: i64, params: &SendAlbumParams) -> Result<Vec<Value>> {
+        if !(2..=10).contains(&params.medias.len()) {
+            return Err(SimplifyError::AlbumSize(params.medias.len()));
+        }
+        let deadline = deadline_after(params.timeout_ms);
+        // 整组**一个**订阅、挂在请求之前：相册各项的结局按「谁先传完谁先回」到，
+        // 先到的那几条必须有人接着，不能等第 1 项等完了才开始听。
+        let watch = OutcomeWatch::new(self.host);
         let request_id = self.invoke_send_album(chat_id, params)?;
-        let deadline = Instant::now() + Duration::from_millis(params.timeout_ms);
 
         let response = self.await_response(request_id, deadline, params.timeout_ms)?;
         let ids: Vec<Option<i64>> = pending_messages(&response)
@@ -3257,9 +3400,10 @@ impl Simplify {
                 self.cancel_sending(chat_id, ids[index..].iter().flatten());
                 return Err(SimplifyError::Timeout(params.timeout_ms));
             };
-            messages.push(self.await_outcome(
+            messages.push(self.outcome_of(
                 chat_id,
-                Some(old_message_id),
+                &watch,
+                old_message_id,
                 deadline,
                 params.timeout_ms,
             )?);
@@ -3285,10 +3429,11 @@ impl Simplify {
     fn await_response(
         &self,
         request_id: RequestId,
-        deadline: Instant,
+        deadline: Option<Instant>,
         timeout_ms: u64,
     ) -> Result<Value> {
-        let Some(response) = self.wait_response(request_id, remaining_ms(deadline)) else {
+        let waited = deadline.map_or(WAIT_FOREVER_MS, |deadline| remaining_ms(deadline));
+        let Some(response) = self.wait_response(request_id, waited) else {
             return Err(SimplifyError::Timeout(timeout_ms));
         };
         match error_of(&response) {
@@ -3297,27 +3442,19 @@ impl Simplify {
         }
     }
 
-    /// 等一条临时消息的**结局**：成功给最终 `Message`，失败给错误，超时先撤回再给错误。
+    /// 从结局收集器里取一条：成功给最终 `Message`，失败给错误，超时先撤回再给错误。
     ///
-    /// 走**兜底的 `"update"` 通道** + `old_message_id` 精确匹配：成功和失败两条更新
-    /// 都在这一条通道上，所以一次等待就能拿到「到底成了没」。
-    fn await_outcome(
+    /// 收集器是**请求发出之前**挂上的（[\`OutcomeWatch\`]），所以先到的结局不会丢——
+    /// 以前这里是「拿到响应之后才开始等」，相册的前几项因此常常等不到。
+    fn outcome_of(
         &self,
         chat_id: i64,
-        old_message_id: Option<i64>,
-        deadline: Instant,
+        watch: &OutcomeWatch,
+        old_message_id: i64,
+        deadline: Option<Instant>,
         timeout_ms: u64,
     ) -> Result<Value> {
-        let Some(old_message_id) = old_message_id else {
-            return Err(SimplifyError::Timeout(timeout_ms));
-        };
-        let filter = json!({
-            FILTER_EVENT_TYPE_KEY: UPDATE_EVENT,
-            "old_message_id": old_message_id,
-        })
-        .to_string();
-        let Some(update) = payload_of(self.host.wait_for_update(&filter, remaining_ms(deadline)))
-        else {
+        let Some(update) = watch.wait(old_message_id, deadline) else {
             // 没等到结局：消息多半还卡在发送中，撤回它
             self.cancel_sending(chat_id, std::iter::once(&old_message_id));
             return Err(SimplifyError::Timeout(timeout_ms));
@@ -3374,7 +3511,7 @@ impl Simplify {
             .td_invoke_simplified(td_api::EditMessageText::METHOD, &payload.to_string())?;
         self.await_response(
             request_id,
-            Instant::now() + Duration::from_millis(params.timeout_ms),
+            deadline_after(params.timeout_ms),
             params.timeout_ms,
         )
     }
@@ -3394,7 +3531,7 @@ impl Simplify {
             .td_invoke_simplified(td_api::EditMessageCaption::METHOD, &payload.to_string())?;
         self.await_response(
             request_id,
-            Instant::now() + Duration::from_millis(params.timeout_ms),
+            deadline_after(params.timeout_ms),
             params.timeout_ms,
         )
     }
@@ -3416,7 +3553,7 @@ impl Simplify {
             .td_invoke_simplified(td_api::EditMessageMedia::METHOD, &payload.to_string())?;
         self.await_response(
             request_id,
-            Instant::now() + Duration::from_millis(params.timeout_ms),
+            deadline_after(params.timeout_ms),
             params.timeout_ms,
         )
     }
@@ -3437,11 +3574,7 @@ impl Simplify {
         let request_id = self
             .host
             .td_invoke_simplified(td_api::EditMessageReplyMarkup::METHOD, &payload.to_string())?;
-        self.await_response(
-            request_id,
-            Instant::now() + Duration::from_millis(timeout_ms),
-            timeout_ms,
-        )
+        self.await_response(request_id, deadline_after(timeout_ms), timeout_ms)
     }
 
     /// 删消息（`deleteMessages`），`revoke = true` 表示对所有人撤回。
@@ -3463,12 +3596,8 @@ impl Simplify {
         let request_id = self
             .host
             .td_invoke_simplified(td_api::DeleteMessages::METHOD, &params.to_string())?;
-        self.await_response(
-            request_id,
-            Instant::now() + Duration::from_millis(timeout_ms),
-            timeout_ms,
-        )
-        .map(|_| ())
+        self.await_response(request_id, deadline_after(timeout_ms), timeout_ms)
+            .map(|_| ())
     }
 
     /// 回一条 callback query（点了内联按钮之后必须回，否则客户端一直转圈）。
@@ -3491,12 +3620,8 @@ impl Simplify {
         let request_id = self
             .host
             .td_invoke_simplified(td_api::AnswerCallbackQuery::METHOD, &params.to_string())?;
-        self.await_response(
-            request_id,
-            Instant::now() + Duration::from_millis(timeout_ms),
-            timeout_ms,
-        )
-        .map(|_| ())
+        self.await_response(request_id, deadline_after(timeout_ms), timeout_ms)
+            .map(|_| ())
     }
 
     // ── 异步版：不阻塞当前线程，结果走闭包 ────────────────────────
@@ -4342,6 +4467,25 @@ mod tests {
 
     /// 解析结果落到 `formattedText`；拿不到就退回纯文本（Markdown 写错也不该发不出去）。
     #[test]
+    fn formatted_text_drops_the_transport_marker() {
+        // TDLib 的响应带 `@extra`（请求号回显）。它**不是** `formattedText` 的字段，
+        // 留着再塞进 inputMessagePhoto.caption 会被 TDLib 拒：
+        // `400: Invalid message content specified`（内联消息编辑就这么挂过）。
+        let response = json!({
+            "@extra": "24",
+            "@type": "formattedText",
+            "text": "图注",
+            "entities": [],
+        });
+        let formatted = formatted_from(&Text::plain("图注"), Some(&response));
+        assert_eq!(formatted["@type"], json!("formattedText"));
+        assert!(
+            formatted.get("@extra").is_none(),
+            "@extra 必须剥掉：{formatted}"
+        );
+        assert_eq!(formatted["text"], json!("图注"));
+    }
+
     fn formatted_text_comes_from_tdlib_or_falls_back_to_plain() {
         let text = Text::markdown("**hi**");
         let parsed = json!({
@@ -4771,6 +4915,136 @@ mod tests {
             .map(|message| message["id"].as_i64().unwrap())
             .collect();
         assert_eq!(ids, vec![111, 112], "与 medias 同序的最终消息");
+    }
+
+    /// 相册各项的结局**按谁先传完谁先回**，可能在第 1 项还在等的时候就到齐了；
+    /// 那时也必须有人接着——这正是「相册通常都失败」那个 bug 的现场。
+    ///
+    /// 时序刻意做成「响应一到，整组结局立刻全推」：结局面在等待开始**之前**到，
+    /// 老实现（拿到响应之后才逐项 wait_for_update）会全部丢光，只剩超时。
+    #[test]
+    fn album_keeps_outcomes_that_arrive_before_it_asks_for_them() {
+        let rt = runtime();
+        let simplify = simplify(&rt);
+
+        let responder = {
+            let rt = Arc::clone(&rt);
+            std::thread::spawn(move || {
+                let id = loop {
+                    let sent = rt.sent_requests();
+                    if let Some(request) = sent.iter().find(|r| r.method == "sendMessageAlbum") {
+                        break request.id;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                // 响应：一组临时消息。
+                rt.deliver_response(&json!({
+                    "@type": "messages",
+                    "total_count": 3,
+                    "messages": [
+                        { "@type": "message", "id": 11, "chat_id": 7 },
+                        { "@type": "message", "id": 12, "chat_id": 7 },
+                        { "@type": "message", "id": 13, "chat_id": 7 },
+                    ],
+                    "request_id": id,
+                }))
+                .unwrap();
+                // 结局紧跟着**一次性全到**，顺序还故意和临时消息顺序不一致。
+                for (old, new) in [(13, 113), (11, 111), (12, 112)] {
+                    rt.publish_update(&send_succeeded(old, new)).unwrap();
+                }
+            })
+        };
+
+        let messages = simplify
+            .send_message_album(
+                7,
+                &SendAlbumParams {
+                    medias: vec![
+                        Media::photo("/tmp/a.jpg"),
+                        Media::photo("/tmp/b.jpg"),
+                        Media::photo("/tmp/c.jpg"),
+                    ],
+                    timeout_ms: 2_000,
+                    ..SendAlbumParams::default()
+                },
+            )
+            .unwrap();
+        responder.join().unwrap();
+
+        let ids: Vec<i64> = messages
+            .iter()
+            .map(|message| message["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![111, 112, 113], "结局先到也要按 medias 顺序收齐");
+    }
+
+    /// 不写 timeout_ms 就**一直等**：结局晚到多久都算数，不判超时、不撤回。
+    #[test]
+    fn sending_without_a_timeout_waits_however_long_it_takes() {
+        let rt = runtime();
+        let simplify = simplify(&rt);
+
+        let responder = {
+            let rt = Arc::clone(&rt);
+            std::thread::spawn(move || {
+                let id = loop {
+                    let sent = rt.sent_requests();
+                    if let Some(request) = sent.iter().find(|r| r.method == "sendMessage") {
+                        break request.id;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                rt.deliver_response(&json!({
+                    "@type": "message",
+                    "id": 11,
+                    "chat_id": 7,
+                    "request_id": id,
+                }))
+                .unwrap();
+                // 「网络很慢」：默认预算早就过了，结局才回来。
+                std::thread::sleep(Duration::from_millis(300));
+                rt.publish_update(&send_succeeded(11, 111)).unwrap();
+            })
+        };
+
+        let message = simplify
+            .send_message(7, &SendMessageParams::text("hi"))
+            .unwrap();
+        responder.join().unwrap();
+
+        assert_eq!(message["id"], 111);
+        assert!(
+            !rt.sent_requests()
+                .iter()
+                .any(|request| request.method == "deleteMessages"),
+            "没超时就不该撤回"
+        );
+    }
+
+    /// 结局比「开始等」先到也必须留住——这正是相册那次失败的直接原因。
+    ///
+    /// 这里直接钉收集器本身，不靠线程时序：结局先推进去，再问它要。
+    #[test]
+    fn outcomes_are_kept_even_if_they_arrive_before_the_wait() {
+        let rt = runtime();
+        // SAFETY: rt 比 simplify 活得久。
+        let host = unsafe { HostApi::from_raw(rt.vtable_ptr()) }.unwrap();
+        let watch = OutcomeWatch::new(host);
+
+        rt.publish_update(&send_succeeded(11, 111)).unwrap();
+        rt.publish_update(&send_failed(12, 400, "Bad file"))
+            .unwrap();
+
+        let ok = watch
+            .wait(11, Some(Instant::now() + Duration::from_secs(2)))
+            .expect("先到的成功结局不该丢");
+        assert_eq!(ok["message"]["id"], 111);
+
+        let failed = watch
+            .wait(12, Some(Instant::now() + Duration::from_secs(2)))
+            .expect("先到的失败结局也不该丢");
+        assert!(send_failed_of(&failed).is_some());
     }
 
     /// 相册里**任一项**失败就是失败。
