@@ -113,6 +113,14 @@ zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2
 inherits = "dev"
 opt-level = 1
 
+# ring 的 C 代码在 MSVC 下带 `-Z7` 会撞上 D8050（命令行塞不进调试记录）编不过；
+# 它不是业务代码，调试信息也没用，dev / debug 两个 profile 一律关掉。
+[profile.dev.package.ring]
+debug = false
+
+[profile.debug.package.ring]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
