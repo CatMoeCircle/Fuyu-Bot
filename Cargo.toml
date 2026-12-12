@@ -106,7 +106,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 ureq = { version = "3.4.2", default-features = false, features = ["rustls", "gzip"] }
 # TUI 插件商店的 zip 解包。**只给 CLI**：加载器与运行时永远不碰压缩包（P1 的边界）。
 # 只要 deflate（flate2 后端）：aes/bzip2/zstd/xz 这些作者包里用不到，别拖一串 C 依赖。
-zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # 开发迭代用：比 dev 略高优化，保留完整调试信息。
 [profile.debug]

@@ -2244,10 +2244,34 @@ pub(crate) fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
         let mut entry = archive.by_index(index).map_err(|error| {
             format!("读插件包第 {index} 个条目失败：{error}（包损坏，重新下载）")
         })?;
-        let name = entry.name().to_owned();
+        // zip 9 起 `name()` 返回 `Result<Cow<str>>`：名字不是合法 UTF-8 时直接拒绝，
+        // 而不是退回有损转换——名字本身参与下面的路径校验与错误提示。
+        let name = entry
+            .name()
+            .map(|name| name.into_owned())
+            .map_err(|error| {
+                format!("读插件包第 {index} 个条目的名字失败：{error}（不是合法 UTF-8，拒绝解压）")
+            })?;
+        // zip 9 起 `enclosed_name()` 自己会挡掉更多东西（Windows 上的保留设备名、尾点 /
+        // 尾空格、`:` 数据流，以及 zip-slip），一律返回 `None`。为了保住「为什么被拒」的
+        // 具体原因（也为了 Linux 与 Windows 上的提示一致），这里按同一套规则重判原始名字。
         let Some(relative) = entry.enclosed_name() else {
+            let raw = Path::new(&name);
+            let slash = name.replace('\\', "/");
+            let escapes = slash.starts_with('/')
+                || raw
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir));
+            if escapes {
+                return Err(format!(
+                    "插件包里的条目 {name:?} 是绝对路径或含 `..`（zip-slip），拒绝解压"
+                ));
+            }
+            if let Err(reason) = validate_entry_path(raw) {
+                return Err(format!("插件包里的条目 {name:?} {reason}，拒绝解压"));
+            }
             return Err(format!(
-                "插件包里的条目 {name:?} 是绝对路径或含 `..`（zip-slip），拒绝解压"
+                "插件包里的条目 {name:?} 不是安全的相对路径，拒绝解压"
             ));
         };
         if relative.as_os_str().is_empty() {
