@@ -195,6 +195,10 @@ struct Waiter {
     result: Mutex<Option<Value>>,
     cancelled: AtomicBool,
     ready: Condvar,
+    /// 谁在等：插件卸载时按它把等待位放掉，免得 `plugin_stop` 里 join 一个永远等不到的线程。
+    owner: u64,
+    /// 哪个子作用域（0 = 插件的根作用域）：脚本插件单独卸载时按它放。
+    scope: u64,
 }
 
 /// 存在服务容器里的裸 vtable 指针 + 注册它的插件。
@@ -1152,6 +1156,20 @@ impl HostRuntime {
         self.dispatch_inline(payload);
     }
 
+    /// 读一个 TDLib 的 **int64** 字段。
+    ///
+    /// ⚠️ TDLib 的 JSON 把 `int64` 序列化成**字符串**（`"id":"6876378706491910473"`），
+    /// 因为 64 位整数超出 JavaScript 的安全整数范围。只认 `as_i64()` 会把线上
+    /// 每一条更新都读成 `None`，然后静默 `return` —— 单测里用 `json!({"id": 123})`
+    /// 的形状写数字，所以测试全绿、线上全挂。
+    ///
+    /// 唯一的宽入口：数字与数字字符串都认。
+    fn id_i64(value: &Value, key: &str) -> Option<i64> {
+        let raw = value.get(key)?;
+        raw.as_i64()
+            .or_else(|| raw.as_str().and_then(|text| text.trim().parse().ok()))
+    }
+
     /// 内联消息的三条链路：查询派发 / 选中结果 / 按钮回调。
     ///
     /// 事件一律 `emit_scoped` 给**归属**插件；查不到归属（插件重启过、旧内联消息）
@@ -1159,7 +1177,7 @@ impl HostRuntime {
     fn dispatch_inline(&self, payload: &Value) {
         match payload.get("@type").and_then(Value::as_str) {
             Some("updateNewInlineQuery") => {
-                let Some(query_id) = payload.get("id").and_then(Value::as_i64) else {
+                let Some(query_id) = Self::id_i64(payload, "id") else {
                     return;
                 };
                 let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
@@ -1279,9 +1297,10 @@ impl HostRuntime {
     fn inline_answer(&self, input_json: &str) -> Result<Value, Value> {
         let input: Value = serde_json::from_str(input_json)
             .map_err(|e| error_value(format!("入参不是合法 JSON: {e}")))?;
-        let query_id = input
-            .get("inline_query_id")
-            .and_then(Value::as_i64)
+        // `inline_query_id` 是 TDLib 的 int64：大值会写成字符串，
+        // 直接 as_i64 会读成 None，然后报「缺少 inline_query_id」——插件明明答了，
+        // 宿主却说没收到（用户看到的就是候选列表一直转圈）。
+        let query_id = Self::id_i64(&input, "inline_query_id")
             .ok_or_else(|| error_value("缺少 inline_query_id"))?;
         let owner = self
             .current_caller()
@@ -2492,6 +2511,7 @@ impl HostRuntime {
     }
 
     /// 当前子作用域（本线程作用域栈顶；0 = 插件根作用域 / 宿主根）。
+    /// 当前作用域栈顶的 owner（没有就是 0 = 宿主自己）。
     fn current_scope(&self) -> u64 {
         SCOPE_STACK.with(|stack| stack.borrow().last().map(|(_, scope)| *scope).unwrap_or(0))
     }
@@ -2659,6 +2679,13 @@ impl HostRuntime {
         if let Some(info) = self.scopes().get_mut(&scope) {
             info.alive = false;
         }
+        // 这个作用域里的等待位同理：脚本卸载之后那个线程不能再跑库里的代码。
+        let released = self.release_waiters(|waiter| waiter.scope == scope);
+        if released > 0 {
+            self.warn(&format!(
+                "作用域撤销：放掉 {released} 个还在等的 wait_for_update"
+            ));
+        }
         let removed = self.take_registrations(|r| r.scope == scope);
         let removed_count = removed.len();
         if self.trace_enabled() {
@@ -2712,6 +2739,41 @@ impl HostRuntime {
     /// target），区别只在级别：这条不是「出事了」，是「记一笔」。
     pub(crate) fn info(&self, message: &str) {
         tracing::info!(target: "fuyubot::host", "{message}");
+    }
+
+    /// 放掉某个插件名下**所有**还在等的 `wait_for_update`。
+    ///
+    /// ⚠️ **必须在 `plugin_stop` 之前调**（见 `LoadedPlugin::drop`）：默认「不设上限」
+    /// 之后，一个挂着的等待会活到永远，而插件是动态库——`plugin_stop` 里 join 它就是死等。
+    /// `rollback_owner` 里再放一次是无害的兜底（幂等：取消位已经置上了）。
+    pub(crate) fn release_owner_waiters(&self, owner: u64) -> usize {
+        let released = self.release_waiters(|waiter| waiter.owner == owner);
+        if released > 0 {
+            self.warn(&format!(
+                "插件卸载：放掉 {released} 个还在等的 wait_for_update"
+            ));
+        }
+        released
+    }
+
+    /// 放掉满足条件的等待位：置取消位 + 叫醒，`wait_for_update` 那边会立刻返回「没等到」。
+    ///
+    /// 返回放掉了几个。插件卸载 / 作用域撤销时调——默认「不设上限」之后，
+    /// 没人叫醒的等待会一直挂着，而它跑的可能是即将被卸载的库里的代码。
+    fn release_waiters(&self, predicate: impl Fn(&Waiter) -> bool) -> usize {
+        let targets: Vec<Arc<Waiter>> = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|waiter| predicate(waiter))
+            .cloned()
+            .collect();
+        for waiter in &targets {
+            waiter.cancelled.store(true, Ordering::SeqCst);
+            waiter.ready.notify_all();
+        }
+        targets.len()
     }
 
     fn registrations(&self) -> MutexGuard<'_, Vec<Registration>> {
@@ -4414,8 +4476,18 @@ unsafe extern "C" fn api_on(
     let handle = rt
         .events
         .on_scoped(owner, callback_event.clone(), filter, move |payload| {
-            let Ok(text) = CString::new(payload.to_string()) else {
-                return Ok(());
+            // 负载文本由**本次广播**共享：整次 `emit` 只序列化一遍，而不是每个订阅者一遍。
+            // 只有「回调里自己发的那条别的负载」才在这里现编码。
+            let owned;
+            let text = match fuyubot_event::shared_payload_text(payload) {
+                Some(shared) => shared,
+                None => {
+                    owned = match CString::new(payload.to_string()) {
+                        Ok(text) => text,
+                        Err(_) => return Ok(()),
+                    };
+                    owned.as_ptr()
+                }
             };
             // SAFETY: ABI 契约保证 host 来自本运行时，且它比订阅活得久。
             let Some(rt) = (unsafe { runtime(host as *mut c_void) }) else {
@@ -4435,7 +4507,7 @@ unsafe extern "C" fn api_on(
 
             // 插件 panic 在这里被接住：不传播、不 abort，也不打断其余订阅者。
             match panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                callback(user_data as *mut c_void, text.as_ptr())
+                callback(user_data as *mut c_void, text)
             })) {
                 Ok(0) => {
                     if let Some(source) = source.as_deref() {
@@ -5355,7 +5427,11 @@ unsafe extern "C" fn api_wait_for_update(
             trace::text(unsafe { cstr(filter_json) }.unwrap_or(""))
         );
     }
-    let waiter = Arc::new(Waiter::default());
+    let waiter = Arc::new(Waiter {
+        owner: rt.current_owner(),
+        scope: rt.current_scope(),
+        ..Waiter::default()
+    });
     let id = rt.next_waiter.fetch_add(1, Ordering::Relaxed);
     rt.waiters
         .lock()
@@ -5375,7 +5451,10 @@ unsafe extern "C" fn api_wait_for_update(
         }
     });
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    // `WAIT_FOREVER` 是**默认**：不设上限，一直等到匹配 / 被取消。
+    // 不能拿它去算截止时刻——`Instant + Duration::from_millis(u64::MAX)` 会溢出 panic。
+    let deadline = (timeout_ms != fuyubot_abi::WAIT_FOREVER)
+        .then(|| Instant::now() + Duration::from_millis(timeout_ms));
     let matched = {
         let mut slot = waiter.result.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -5385,15 +5464,23 @@ unsafe extern "C" fn api_wait_for_update(
             if waiter.cancelled.load(Ordering::SeqCst) {
                 break false;
             }
-            let now = Instant::now();
-            if timeout_ms == 0 || now >= deadline {
+            if timeout_ms == 0 {
                 break false;
             }
-            let (guard, _) = waiter
-                .ready
-                .wait_timeout(slot, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            slot = guard;
+            slot = match deadline {
+                None => waiter.ready.wait(slot).unwrap_or_else(|e| e.into_inner()),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break false;
+                    }
+                    waiter
+                        .ready
+                        .wait_timeout(slot, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+            };
         }
     };
 
@@ -5676,10 +5763,11 @@ impl HostRuntime {
             .filter(|value| value.is_object())
             .cloned()
             .ok_or_else(|| error_value("缺少 payload"))?;
+        // 插件不写就一直等（与 simplify 的默认一致）：网络慢不等于出错。
         let timeout_ms = input
             .get("timeout_ms")
             .and_then(Value::as_u64)
-            .unwrap_or(30_000);
+            .unwrap_or(fuyubot_abi::WAIT_FOREVER);
         let meta = self.find_trigger(chat_id, message_id);
         let has_ephemeral = input
             .get("ephemeral_message_id")
@@ -7483,6 +7571,51 @@ mod tests {
         handle.join().unwrap();
     }
 
+    /// 默认「不设上限」：没人发更新就一直等，**不能**因为算截止时刻溢出而 panic；
+    /// 被取消（插件卸载就是这条路径）时立刻返回「没等到」。
+    #[test]
+    fn wait_forever_blocks_until_cancelled_instead_of_overflowing() {
+        let rt = runtime();
+        let waiting = Arc::clone(&rt);
+        let started = Instant::now();
+
+        let handle = std::thread::spawn(move || {
+            // SAFETY: rt 在这个线程 join 之前一直活着。
+            let api = unsafe { fuyubot_abi::HostApi::from_raw(waiting.vtable_ptr()) }.unwrap();
+            api.wait_for_update("{}", fuyubot_abi::WAIT_FOREVER)
+                .did_match()
+        });
+
+        // 等它把等待位挂上，再取消（插件卸载走的就是这条）。
+        let id = loop {
+            if let Some(id) = rt.waiters.lock().unwrap().keys().copied().max() {
+                break id;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "等待位一直没建起来"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // SAFETY: 句柄由本运行时发放。
+        unsafe {
+            (rt.vtable().cancel_wait.unwrap())(
+                rt.vtable().host_ctx,
+                WaitHandle {
+                    id,
+                    matched: 0,
+                    _reserved: 0,
+                    payload_json: core::ptr::null(),
+                },
+            );
+        }
+        assert!(!handle.join().unwrap(), "被取消的等待不算等到");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "WAIT_FOREVER 不该在取消之后还挂着"
+        );
+    }
+
     #[test]
     fn wait_for_update_times_out() {
         let rt = runtime();
@@ -8746,6 +8879,70 @@ mod tests {
             "query": query,
             "offset": ""
         })
+    }
+
+    /// **线上真实形状**：TDLib 把 `int64` 序列化成字符串。
+    ///
+    /// 这条用例存在的唯一理由：`inline_query_update` 传的是数字，如果只用它测，
+    /// 「`as_i64()` 读不到字符串 id」这个 bug 会永远测不出来——而线上每一条
+    /// 内联查询都会被静默丢掉（用户看到的是候选列表一直转圈）。
+    fn inline_query_update_as_tdlib(query_id: i64, query: &str) -> Value {
+        json!({
+            "@type": "updateNewInlineQuery",
+            "id": query_id.to_string(),
+            "sender_user_id": "9",
+            "query": query,
+            "offset": ""
+        })
+    }
+
+    /// TDLib 把 `int64` 写成字符串：`id_i64` 两种形态都必须读得出来。
+    #[test]
+    fn id_i64_reads_both_numbers_and_numeric_strings() {
+        let number = json!({"id": 9});
+        assert_eq!(HostRuntime::id_i64(&number, "id"), Some(9));
+        let text = json!({"id": "6876378706491910473"});
+        assert_eq!(
+            HostRuntime::id_i64(&text, "id"),
+            Some(6876378706491910473),
+            "TDLib 的 int64 是字符串，只认 as_i64 会把线上每条查询丢掉"
+        );
+        assert_eq!(HostRuntime::id_i64(&json!({}), "id"), None);
+        assert_eq!(HostRuntime::id_i64(&json!({"id": ""}), "id"), None);
+    }
+
+    #[test]
+    fn inline_query_with_string_int64_ids_is_still_dispatched() {
+        // 线上真实形状：TDLib 把 int64 写成字符串。用**收事件**的方式断言，
+        // 因为「聚合窗口在不在」区分不了 bug——读不到 id 时函数直接 return，
+        // 而 `take()` 对不存在的 query 也只返回 None，那种断言太弱。
+        let rt = runtime();
+        rt.set_self_user(json!({"id": 1, "type": {"@type": "userTypeBot"}}));
+        rt.install_config(None, json!({"inline": {"timeout_ms": 60_000}}));
+        let _owner = register_inline_as(&rt, json!({"id": "share"}));
+
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _sub = rt.events.on(INLINE_QUERY_EVENT, None, move |payload| {
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(payload.clone());
+            Ok(())
+        });
+
+        rt.dispatch_inline(&inline_query_update_as_tdlib(6876378706491910473, ""));
+        {
+            let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                seen.len(),
+                1,
+                "字符串形态的 id 也必须派发 inlineQuery 事件（否则插件收不到，候选列表永远转圈）"
+            );
+        }
+        assert!(
+            rt.inline_aggregator.take(6876378706491910473).is_some(),
+            "窗口必须按真实 query id 开出来"
+        );
     }
 
     /// 两个插件认领同一条查询：**等两家都回答**才发，结果按派发顺序合并成一条。
