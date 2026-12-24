@@ -1250,19 +1250,16 @@ pub mod markdown {
         let (text, credit) = split_cite(inner);
         let text = break_lines(text.trim());
         let credit = credit.map(|credit| inline(credit.trim()));
-        if tag.has("expandable") {
-            json!({
-                "@type": "inputPageBlockExpandableBlockQuote",
-                "text": inline(&text),
-                "credit": credit,
-            })
+        let kind = if tag.has("expandable") {
+            "inputPageBlockExpandableBlockQuote"
         } else {
-            json!({
-                "@type": "inputPageBlockBlockQuote",
-                "blocks": vec![paragraph_block(&text)],
-                "credit": credit,
-            })
-        }
+            "inputPageBlockBlockQuote"
+        };
+        json!({
+            "@type": kind,
+            "blocks": vec![paragraph_block(&text)],
+            "credit": credit,
+        })
     }
 
     fn details_block(inner: &str, tag: &Tag<'_>) -> Option<Value> {
@@ -2580,6 +2577,22 @@ mod tests {
         assert_eq!(blocks[1]["@type"], "inputPageBlockDivider");
         assert_eq!(blocks[2]["@type"], "inputPageBlockMathematicalExpression");
         assert_eq!(blocks[2]["expression"], "a^2+b^2");
+    }
+
+    /// TDLib 1.8.72 起折叠引用和普通引用同形：`blocks` 承载嵌套块，不再有 `text`。
+    #[test]
+    fn expandable_quotes_use_blocks_like_regular_quotes() {
+        let blocks = blocks("<blockquote expandable>折叠<br>第二行<cite>我</cite></blockquote>");
+        assert_eq!(blocks.len(), 1);
+        let quote = &blocks[0];
+        assert_eq!(quote["@type"], "inputPageBlockExpandableBlockQuote");
+        assert!(quote.get("text").is_none(), "1.8.72 已移除 text 字段");
+        assert_eq!(quote["blocks"].as_array().unwrap().len(), 1);
+        assert_eq!(quote["blocks"][0]["@type"], "inputPageBlockParagraph");
+        assert_eq!(quote["blocks"][0]["text"]["text"], "折叠\n第二行");
+        assert!(quote["credit"].is_object(), "<cite> 应继续落到 credit");
+        serde_json::from_value::<crate::td_api::InputPageBlock>(quote.clone())
+            .expect("折叠引用必须符合 1.8.72 的 InputPageBlock");
     }
 
     #[test]

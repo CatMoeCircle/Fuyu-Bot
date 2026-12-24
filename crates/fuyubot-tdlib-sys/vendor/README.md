@@ -2,8 +2,9 @@
 
 `<版本>/td_api.tl` 是从 TDLib 对应版本原样拷来的 schema，**只为让下游不必联网**。
 
-- **来源**：本仓 Release `TDLib-v1.8.70` 下的 `td_api.tl` 资产（由 `build-tdlib.yml` 产出），
-  也可以从 <https://github.com/tdlib/td> 对应 tag 的 `td/generate/scheme/td_api.tl` 取。
+- **来源**：TDLib 提交 `13dc0eb1222c037858df722cb0141ec436bb23b2`（"Update version to 1.8.72."，
+  CMake 版本 1.8.72）的 `td/generate/scheme/td_api.tl` 原样拷入；本仓 Release `TDLib-v1.8.72`
+  的 `td_api.tl` 资产与它逐字节一致。
 - **许可**：TDLib 整体是 **Boost Software License 1.0**（BSL-1.0），这份 schema 随它一起分发。
 - **用途**：`build.rs` 在 `TDLIB_TD_API_TL` 没设时优先读这里，于是
   crates.io 下游首次构建不用下载 1.2MB、docs.rs 也能直接构建文档页。
