@@ -633,15 +633,27 @@ jobs:
 
   publish:
     name: publish release
-    needs: [build, build-android, build-apk]
+    needs: [plan, build, build-android, build-apk]
     # 只发 tag；或者 dispatch 时显式给了 `publish_tag`（单平台重建，例如「只重建 Linux 并
     # 替换 v0.1.4 上的同名 zip」）。分支 dispatch 不给 publish_tag 时 `ref_name` 是 `master`，
     # 照旧发版会创建 / 覆盖一个叫 master 的 Release，所以那种情况保持不发。
     # 桌面那批被 `enabled: False` 停掉时（那批 job 全 skip），只要 Android 成功就照样发，
     # 所以不能用默认的「needs 全成功」，得显式看各 job 的结果。
-    # ⚠️ APK 失败**不拦**整页发布（zip 那批是独立的交付物），但没有 APK 时下面的表格与说明
-    #    会自动少掉那两行——别让「APK 没编出来」变成「整个 Release 都没了」。
-    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != '') && (needs.build.result == 'success' || needs.build-android.result == 'success' || needs.build-apk.result == 'success') }}
+    #
+    # ⚠️ 2026-12 起仓库启用了 immutable releases：Release 一旦发布，资产就不能再加 / 改 / 删。
+    #    所以门禁必须是「这次请求的每一批都成功」：之前这里是三批里任一成功就发，
+    #    2026-12-24 的 v0.1.11 因此只发了 8/9 个资产（macOS runner 没抢到被取消，Android
+    #    成功就让 publish 跑了），而不可变 Release 补不了资产，只能另发 0.1.12。
+    #    `plan` 的 count 决定某批这次有没有被请求（targets 收窄 / enabled=false 时对应 job
+    #    是 skipped）；被请求的那批必须是 success，否则不发。
+    #    ⚠️ APK 也纳入同一门禁：不可变 Release 缺了 APK 补不回来，宁可不发。
+    if: >-
+      !cancelled() &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != '') &&
+      (needs.plan.outputs.count == '0' || needs.build.result == 'success') &&
+      (needs.plan.outputs.android_count == '0' || needs.build-android.result == 'success') &&
+      (needs.plan.outputs.apk_count == '0' || needs.build-apk.result == 'success') &&
+      (needs.build.result == 'success' || needs.build-android.result == 'success' || needs.build-apk.result == 'success')
     runs-on: ubuntu-latest
     steps:
       # 更新内容要算「上一个版本 tag → 本次 tag」的提交，所以这一 job 也要有仓库与完整历史。

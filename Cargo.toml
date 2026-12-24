@@ -49,7 +49,9 @@ resolver = "3"
 # `addProxy` / `disableProxy`，CLI 配置面板与 Android JNI 读写同一段（密码 / secret 不回显、
 # 不进插件配置树）；SDK 升到 TDLib 1.8.72（折叠引用改用 `blocks`，vendor/1.8.72 的
 # `td_api.tl` 取自构建发布用的那个提交）。ABI 仍为 v6，0.1.10 的插件可继续加载。
-version = "0.1.11"
+# 0.1.12：补全 0.1.11 因 macOS runner 被取消缺的包（immutable release 不能补资产）；发布门禁改成
+# 「本次请求的每一批都成功才发布」。功能同 0.1.11（proxy + TDLib 1.8.72）。
+version = "0.1.12"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
