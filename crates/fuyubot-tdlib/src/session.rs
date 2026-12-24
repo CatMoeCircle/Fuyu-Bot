@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::authorize::{
-    AccountType, LoginError, LoginOutcome, Prompter, TdlibParameters, log_in_with,
+    AccountType, LoginError, LoginOutcome, Prompter, TdlibParameters, log_in_with_pending,
 };
 use crate::client::{Routed, TdClient, TdlibError};
+use crate::proxy::{PendingProxy, ProxyMode};
 
 /// 登录总预算（交互式登录：等验证码 / 扫码可能要好几分钟）。
 pub const LOGIN_BUDGET: Duration = Duration::from_secs(600);
@@ -99,13 +100,40 @@ impl Session {
         budget: Duration,
         prompter: &mut dyn Prompter,
         bypass: &mut dyn FnMut(Routed),
+        proxy: Option<&ProxyMode>,
     ) -> Result<(), SessionError> {
-        match log_in_with(&self.client, parameters, account, prompter, budget, bypass)? {
+        let pending_proxy = proxy.map(|mode| self.send_proxy(mode)).transpose()?;
+        match log_in_with_pending(
+            &self.client,
+            parameters,
+            account,
+            prompter,
+            budget,
+            bypass,
+            pending_proxy,
+        )? {
             LoginOutcome::Ready => {}
             LoginOutcome::Closed => return Err(SessionError::Closed),
         }
         self.me = get_me(&self.client, GET_ME_BUDGET, bypass);
         Ok(())
+    }
+
+    /// 把代理请求交给 TDLib 的队列（**不等响应**）。
+    ///
+    /// ⚠️ TDLib 在 `setTdlibParameters` 之前不会处理代理请求：这里若原地等响应，
+    /// 就会卡到超时（上一版就是这么坏的）。请求先排队，由 `log_in_with_pending`
+    /// 在授权状态机读更新的同时核对它的响应。
+    ///
+    /// TDLib 的 `addProxy` 自己会去重：同一份代理重复添加返回的还是原来那条记录，
+    /// 不会越积越多，所以这里不必先 `getProxies` 再 `enableProxy`。
+    fn send_proxy(&self, mode: &ProxyMode) -> Result<PendingProxy, SessionError> {
+        let (request, strict) = match mode {
+            ProxyMode::Direct => (crate::proxy::ProxySettings::disable_request(), false),
+            ProxyMode::Proxy(settings) => (settings.add_request(), true),
+        };
+        let id = self.client.send(request)?;
+        Ok(PendingProxy { id, strict })
     }
 
     /// 关会话并等 TDLib 确认（数据库刷盘）。

@@ -25,6 +25,7 @@ mod host;
 mod live;
 mod log;
 mod options;
+mod proxy;
 mod run;
 mod state;
 
@@ -45,7 +46,8 @@ use state::{ARG, BUSY, INTERNAL, OK, PANIC, TIMEOUT};
 /// 运行时 ABI 版本。头文件里的 `FUYUBOT_JNI_ABI` 必须与它相同。
 ///
 /// **v1**：六个生命周期/问答方法 + 插件列表、插件详情、两个 TDLib 状态查询
-/// （授权 / 连接）、TDLib JSON 请求、本线程最后一次错误，共十二个。
+/// （授权 / 连接）、TDLib JSON 请求、本线程最后一次错误，共十二个；之后尾部追加了
+/// `nativeInitConfig` / `nativeGetProxy` / `nativeSetProxy` 三个可选方法。
 ///
 /// 这个 crate 从来没有发布过（既没进过 Release 资产，也没在 crates.io 上），
 /// 所以编号一直从 1 起：**v1 就是首个对外版本**，包含下面全部 12 个方法；
@@ -245,6 +247,85 @@ pub unsafe extern "C" fn fuyubot_config_init(json: *const c_char) -> c_int {
     }
 }
 
+/// 读 `<root>/fuyubot.toml` 的 `[proxy]` 段，返回 JSON（不回显 password / secret）。
+///
+/// 不要求运行时在跑；返回线程局部缓冲，纪律与其它查询接口相同。
+/// 参数错 / 文件不合法 = `NULL`，原因看 `fuyubot_last_error()`。
+///
+/// # Safety
+/// `root` 必须是 NUL 结尾的 UTF-8 C 字符串（空指针 → `NULL`）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fuyubot_get_proxy(root: *const c_char) -> *const c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if root.is_null() {
+            state::set_last_error("get_proxy 的 root 是空指针");
+            return None;
+        }
+        // SAFETY: 调用方保证指针是 NUL 结尾的 C 字符串；只在本次调用里用。
+        let Ok(text) = (unsafe { CStr::from_ptr(root) }).to_str() else {
+            state::set_last_error("get_proxy 的 root 不是合法 UTF-8");
+            return None;
+        };
+        match proxy::get_proxy_json(text) {
+            Ok(json) => Some(json),
+            Err(error) => {
+                state::set_last_error(&error);
+                None
+            }
+        }
+    }));
+    match outcome {
+        Ok(Some(json)) => state::store_output(&json),
+        Ok(None) => std::ptr::null(),
+        Err(_) => {
+            state::fail("fuyubot_get_proxy 里 panic（已兜住）");
+            std::ptr::null()
+        }
+    }
+}
+
+/// 写 `<root>/fuyubot.toml` 的 `[proxy]` 段。JSON 形状：
+///
+/// ```json
+/// {"root":"/data/…/files","type":"socks5","server":"127.0.0.1","port":1080,
+///  "username":"u","password":"p","http_only":false,"secret":""}
+/// ```
+///
+/// 省略的字段 = 不动那个键；`type = "none"` 关闭代理。按「现有配置 + 本次补丁」
+/// 校验，写错返回 `ARG` 且不动文件；写盘失败返回 `INTERNAL`。
+///
+/// # Safety
+/// `json` 必须是 NUL 结尾的 UTF-8 C 字符串（空指针 → `ARG`）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fuyubot_set_proxy(json: *const c_char) -> c_int {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if json.is_null() {
+            state::set_last_error("set_proxy 的 json 是空指针");
+            return ARG;
+        }
+        // SAFETY: 调用方保证指针是 NUL 结尾的 C 字符串；只在本次调用里用。
+        let Ok(text) = (unsafe { CStr::from_ptr(json) }).to_str() else {
+            state::set_last_error("set_proxy 的 json 不是合法 UTF-8");
+            return ARG;
+        };
+        match proxy::set_proxy_json(text) {
+            Ok(()) => OK,
+            Err(error) => {
+                let code = if error.is_arg() { ARG } else { INTERNAL };
+                state::set_last_error(&error.message());
+                code
+            }
+        }
+    }));
+    match outcome {
+        Ok(code) => code,
+        Err(_) => {
+            state::fail("fuyubot_set_proxy 里 panic（已兜住）");
+            PANIC
+        }
+    }
+}
+
 /// 优雅停车，最多等 8 秒。没在跑 = 直接 [`OK`]（幂等）。
 #[unsafe(no_mangle)]
 pub extern "C" fn fuyubot_stop() -> c_int {
@@ -431,7 +512,7 @@ pub unsafe extern "C" fn fuyubot_td_request(
 
 // ── JNI 绑定（RegisterNatives）──────────────────────────────────────
 
-/// `JNI_OnLoad`：缓存 `JavaVM`，并把十二个 native 方法绑到 [`NATIVE_CLASS`]。
+/// `JNI_OnLoad`：缓存 `JavaVM`，并把十五个 native 方法绑到 [`NATIVE_CLASS`]。
 ///
 /// 绑定失败**不阻止加载**（照样返回 1.6）：第一次调 native 方法时 Java 会抛
 /// `UnsatisfiedLinkError`，消息里带类名与方法名——比 `JNI_OnLoad` 返回 `JNI_ERR`
@@ -447,7 +528,7 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
     JNI_VERSION_1_6
 }
 
-/// 十三个 native 方法的「名字 + 签名 + 函数指针」。
+/// 十五个 native 方法的「名字 + 签名 + 函数指针」。
 ///
 /// `nativeRegister` 的参数是 `Ljava/lang/Object;`：回调只按**方法名 + 签名**调
 /// （`onState` / `onAsk` / `onQr` / `onPlugins`），不认具体接口——所以 `Callback` 可以放在 APK
@@ -455,7 +536,7 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
 ///
 /// `nativeInitConfig` 是**尾部追加的可选方法**：旧 Java 类里没有它，逐个注册只让这一个
 /// 绑不上（见 [`register_natives`]），其余照常；那种情况下壳自己写 `fuyubot.toml` 也一样。
-fn jni_methods() -> [jni::NativeMethod; 13] {
+fn jni_methods() -> [jni::NativeMethod; 15] {
     [
         jni::NativeMethod {
             name: "nativeVersion".into(),
@@ -521,6 +602,16 @@ fn jni_methods() -> [jni::NativeMethod; 13] {
             name: "nativeLastError".into(),
             sig: "()Ljava/lang/String;".into(),
             fn_ptr: native_last_error as *const () as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeGetProxy".into(),
+            sig: "(Ljava/lang/String;)Ljava/lang/String;".into(),
+            fn_ptr: native_get_proxy as *const () as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeSetProxy".into(),
+            sig: "(Ljava/lang/String;)I".into(),
+            fn_ptr: native_set_proxy as *const () as *mut c_void,
         },
     ]
 }
@@ -800,6 +891,70 @@ extern "system" fn native_td_request(
     }
 }
 
+/// 读 `[proxy]` 配置（JSON，不回显凭据）。不要求运行时在跑。
+extern "system" fn native_get_proxy(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    root: JString<'_>,
+) -> jstring {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let root = match read_string(&mut env, root) {
+            Ok(root) => root,
+            Err(error) => {
+                state::set_last_error(&format!("root {error}"));
+                return None;
+            }
+        };
+        match proxy::get_proxy_json(&root) {
+            Ok(json) => Some(json),
+            Err(error) => {
+                state::set_last_error(&error);
+                None
+            }
+        }
+    }));
+    match outcome {
+        Ok(Some(json)) => new_java_string(&mut env, &json),
+        Ok(None) => std::ptr::null_mut(),
+        Err(_) => {
+            state::fail("nativeGetProxy 里 panic（已兜住）");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 写 `[proxy]` 配置（省略字段 = 不动）。返回 `OK` / `ARG` / `INTERNAL`。
+extern "system" fn native_set_proxy(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    options: JString<'_>,
+) -> jint {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let json = match read_string(&mut env, options) {
+            Ok(json) => json,
+            Err(error) => {
+                state::set_last_error(&format!("set_proxy {error}"));
+                return ARG;
+            }
+        };
+        match proxy::set_proxy_json(&json) {
+            Ok(()) => OK,
+            Err(error) => {
+                let code = if error.is_arg() { ARG } else { INTERNAL };
+                state::set_last_error(&error.message());
+                code
+            }
+        }
+    }));
+    match outcome {
+        Ok(code) => code,
+        Err(_) => {
+            state::fail("nativeSetProxy 里 panic（已兜住）");
+            PANIC
+        }
+    }
+}
+
 /// 本线程最后一次错误（`fuyubot_last_error` 的 Java 版）。没有错 = 空串。
 ///
 /// `nativeTdRequest` / `nativePluginInfo` 返回 `null` 时，原因在这里——
@@ -838,6 +993,9 @@ struct ConfigInit {
     tdlib_log_verbosity: Option<i32>,
     #[serde(default)]
     tdlib_path: Option<String>,
+    /// `[proxy]` 的补丁：省略的字段不动；给了就写进 `<root>/fuyubot.toml`。
+    #[serde(default)]
+    proxy: Option<fuyubot_app::config::Proxy>,
     /// `true` = 整份重写模板（会丢注释与 `[plugin.*]` 段）。
     #[serde(default)]
     overwrite: bool,
@@ -880,6 +1038,25 @@ fn config_init_with_json(json: &str) -> c_int {
             return ARG;
         }
     }
+    // 代理补丁按「现有文件 + 补丁」校验：写错是 ARG（壳弹回重填），别落盘后才报。
+    if let Some(patch) = &request.proxy {
+        let path = root.join(fuyubot_app::config::CONFIG_FILE);
+        let current = if path.is_file() {
+            match fuyubot_app::config::load_config(&path) {
+                Ok(config) => config.proxy,
+                Err(error) => {
+                    state::set_last_error(&error);
+                    return ARG;
+                }
+            }
+        } else {
+            fuyubot_app::config::Proxy::default()
+        };
+        if let Err(error) = current.merged(patch).validate() {
+            state::set_last_error(&error);
+            return ARG;
+        }
+    }
 
     let init = fuyubot_app::config::InitRequest {
         name: request.name,
@@ -891,6 +1068,7 @@ fn config_init_with_json(json: &str) -> c_int {
         log_level: request.log_level,
         tdlib_log_verbosity: request.tdlib_log_verbosity,
         tdlib_path: request.tdlib_path,
+        proxy: request.proxy,
         overwrite: request.overwrite,
     };
     match fuyubot_app::config::init_config(root, &init) {
@@ -1112,7 +1290,7 @@ fn stop_runtime() -> c_int {
 mod tests {
     use super::*;
 
-    /// 绑定表必须与头文件 / 文档里的**十三个**方法一一对应：名字或签名写错，
+    /// 绑定表必须与头文件 / 文档里的**十五个**方法一一对应：名字或签名写错，
     /// `RegisterNatives` 在真机上才会失败（本机没有 JVM，只能静态对齐）。
     #[test]
     fn jni_method_table_matches_the_documented_contract() {
@@ -1168,6 +1346,14 @@ mod tests {
                     "nativeLastError".to_owned(),
                     "()Ljava/lang/String;".to_owned()
                 ),
+                (
+                    "nativeGetProxy".to_owned(),
+                    "(Ljava/lang/String;)Ljava/lang/String;".to_owned()
+                ),
+                (
+                    "nativeSetProxy".to_owned(),
+                    "(Ljava/lang/String;)I".to_owned()
+                ),
             ]
         );
     }
@@ -1200,6 +1386,8 @@ mod tests {
             "fuyubot_auth_state",
             "fuyubot_connection_state",
             "fuyubot_td_request",
+            "fuyubot_get_proxy",
+            "fuyubot_set_proxy",
         ] {
             assert!(
                 header.contains(&format!("{symbol}(")),
@@ -1254,6 +1442,11 @@ mod tests {
             "[plugin.*]",
             "[telegram].api_id",
             "\"overwrite\"",
+            "fuyubot_get_proxy",
+            "fuyubot_set_proxy",
+            "nativeGetProxy",
+            "nativeSetProxy",
+            "[proxy]",
         ] {
             assert!(header.contains(token), "头文件缺 {token} 的说明");
         }

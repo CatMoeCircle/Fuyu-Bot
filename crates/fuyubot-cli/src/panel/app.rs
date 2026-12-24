@@ -528,6 +528,8 @@ pub struct ProcessUsage {
 const ACCOUNT_TYPES: [&str; 2] = ["bot", "user"];
 /// 日志级别可选项（`[plugins].log_level`）。
 const LOG_LEVEL_NAMES: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+/// 代理类型可选项（`[proxy].type`）。
+const PROXY_TYPES: [&str; 4] = ["none", "socks5", "http", "mtproto"];
 
 /// 非标量 TOML 值的类别：改完必须还是同一类（数组别悄悄变成字符串）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1008,6 +1010,120 @@ fn build_config_items(
         note("tdlib", "log_verbosity"),
         ConfigKind::Integer { min: 0, max: 5 },
     );
+
+    push_section(&mut items, "proxy");
+    let proxy_kind = config.proxy.kind();
+    let (proxy_display, proxy_note) = match config.proxy.mode() {
+        Ok(_) => (config.proxy.summary(), note("proxy", "type")),
+        Err(error) => (format!("⚠️ {error}"), "错误".to_string()),
+    };
+    push_config_item(
+        &mut items,
+        "proxy",
+        "type",
+        proxy_kind,
+        proxy_display,
+        proxy_note,
+        ConfigKind::Choice(&PROXY_TYPES),
+    );
+    let proxy_server = config.proxy.server.clone().unwrap_or_default();
+    push_config_item(
+        &mut items,
+        "proxy",
+        "server",
+        proxy_server.clone(),
+        if proxy_server.trim().is_empty() {
+            "（未设置）".to_string()
+        } else {
+            proxy_server
+        },
+        note("proxy", "server"),
+        ConfigKind::Text { allow_empty: true },
+    );
+    let proxy_port = config.proxy.port.unwrap_or(0);
+    push_config_item(
+        &mut items,
+        "proxy",
+        "port",
+        proxy_port.to_string(),
+        if proxy_port == 0 {
+            "0（未设置）".to_string()
+        } else {
+            proxy_port.to_string()
+        },
+        note("proxy", "port"),
+        ConfigKind::Integer { min: 0, max: 65535 },
+    );
+    let proxy_username = config.proxy.username.clone().unwrap_or_default();
+    push_config_item(
+        &mut items,
+        "proxy",
+        "username",
+        proxy_username.clone(),
+        if proxy_username.trim().is_empty() {
+            "（空）".to_string()
+        } else {
+            proxy_username
+        },
+        note("proxy", "username"),
+        ConfigKind::Text { allow_empty: true },
+    );
+    let proxy_password_set = config
+        .proxy
+        .password
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    push_config_item(
+        &mut items,
+        "proxy",
+        "password",
+        String::new(),
+        if proxy_password_set {
+            "已保存（不回显；留空 = 不修改）".to_string()
+        } else {
+            "（未设置）".to_string()
+        },
+        note("proxy", "password"),
+        ConfigKind::Text { allow_empty: true },
+    );
+    if let Some(item) = items.last_mut() {
+        item.secret = true;
+    }
+    let proxy_http_only = config.proxy.http_only.unwrap_or(false);
+    push_config_item(
+        &mut items,
+        "proxy",
+        "http_only",
+        proxy_http_only.to_string(),
+        if proxy_http_only {
+            "true（只支持普通 HTTP 请求，不支持 HTTP CONNECT）".to_string()
+        } else {
+            "false（支持 HTTP CONNECT 隧道）".to_string()
+        },
+        note("proxy", "http_only"),
+        ConfigKind::Bool,
+    );
+    let proxy_secret_set = config
+        .proxy
+        .secret
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    push_config_item(
+        &mut items,
+        "proxy",
+        "secret",
+        String::new(),
+        if proxy_secret_set {
+            "已保存（不回显；留空 = 不修改）".to_string()
+        } else {
+            "（未设置）".to_string()
+        },
+        note("proxy", "secret"),
+        ConfigKind::Text { allow_empty: true },
+    );
+    if let Some(item) = items.last_mut() {
+        item.secret = true;
+    }
 
     let headers = config_file_headers(config_path);
     flatten_plugin_items(&config.plugin, "plugin", &headers, &mut items);
@@ -2391,6 +2507,7 @@ impl App {
                 log_verbosity: Some(config.tdlib.log_verbosity()),
                 login_budget: fuyubot_tdlib::LOGIN_BUDGET,
                 login: true,
+                proxy: Some(config.proxy.mode()?),
             }),
             host: login::TuiHost::new(self.login_tx.clone()),
         })
@@ -5412,5 +5529,70 @@ mod tests {
             edit.error
         );
         assert!(!app.config_path.exists(), "不能凭空创建配置");
+    }
+
+    #[test]
+    fn proxy_config_rows_are_editable_and_mask_credentials() {
+        let root = temp("panel-config-proxy");
+        let path = scaffold::init(&root, "demo", 12345).unwrap();
+        let mut app = App::new(
+            root,
+            path.clone(),
+            None,
+            Duration::from_secs(1),
+            SpawnOptions::default(),
+        );
+        app.page = Page::Config;
+        app.focus = Focus::Workspace;
+
+        let kind = &app.config_items[config_index(&app, "proxy", "type")];
+        assert_eq!(kind.value, "none");
+        assert_eq!(kind.display, "none（直连）");
+        assert_eq!(kind.kind, ConfigKind::Choice(&PROXY_TYPES));
+
+        let password = &app.config_items[config_index(&app, "proxy", "password")];
+        assert!(password.secret);
+        assert!(password.value.is_empty(), "代理密码不能回显进编辑框");
+        assert_eq!(password.display, "（未设置）");
+        let secret = &app.config_items[config_index(&app, "proxy", "secret")];
+        assert!(secret.secret);
+        assert!(secret.value.is_empty());
+
+        // 在面板里依次填 types / server / port / password，写回同一个 fuyubot.toml。
+        for (field, input) in [
+            ("type", "socks5"),
+            ("server", "127.0.0.1"),
+            ("port", "1080"),
+            ("password", "p@ss"),
+        ] {
+            app.config_selected = config_index(&app, "proxy", field);
+            app.on_key(key(KeyCode::Enter));
+            let edit = app.config_edit.as_mut().expect("应该打开编辑框");
+            edit.input = input.to_string();
+            edit.cursor = input.chars().count();
+            app.on_key(key(KeyCode::Enter));
+            assert!(app.config_edit.is_none(), "{field} 应该保存成功");
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("type = \"socks5\""), "{text}");
+        assert!(text.contains("password = \"p@ss\""), "{text}");
+        let config = scaffold::load_config(&path).unwrap();
+        assert_eq!(
+            config.proxy.mode().unwrap(),
+            fuyubot_tdlib::ProxyMode::Proxy(fuyubot_tdlib::ProxySettings {
+                server: "127.0.0.1".to_string(),
+                port: 1080,
+                kind: fuyubot_tdlib::ProxyType::Socks5 {
+                    username: String::new(),
+                    password: "p@ss".to_string(),
+                },
+            })
+        );
+        let password = &app.config_items[config_index(&app, "proxy", "password")];
+        assert!(password.secret);
+        assert!(password.value.is_empty(), "保存后也不回显");
+        assert!(password.display.contains("已保存"));
+        let kind = &app.config_items[config_index(&app, "proxy", "type")];
+        assert_eq!(kind.display, "socks5（127.0.0.1:1080）");
     }
 }

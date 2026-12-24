@@ -867,6 +867,7 @@ async fn login_async(args: LoginArgs) -> Result<(), Box<dyn std::error::Error>> 
             log_verbosity: Some(config.tdlib.log_verbosity()),
             login_budget: fuyubot_tdlib::LOGIN_BUDGET,
             login: true,
+            proxy: Some(config.proxy.mode()?),
         }),
         host: Arc::new(ConsoleHost::new()),
     };
@@ -1062,6 +1063,7 @@ async fn run_async(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
                 log_verbosity: Some(config.tdlib.log_verbosity()),
                 login_budget: fuyubot_tdlib::LOGIN_BUDGET,
                 login: !args.no_login,
+                proxy: Some(config.proxy.mode()?),
             })
         } else {
             None

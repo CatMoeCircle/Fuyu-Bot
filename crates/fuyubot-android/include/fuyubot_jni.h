@@ -40,6 +40,8 @@
  *   {"root": "/data/…/files", "api_id": 12345, "api_hash": "…",
  *    "account_type": "bot", "data_dir": "data", "plugin_dir": "plugins",
  *    "log_level": "info", "tdlib_log_verbosity": 1, "tdlib_path": "",
+ *    "proxy": {"type": "socks5", "server": "127.0.0.1", "port": 1080,
+ *              "username": "u", "password": "p"},
  *    "overwrite": false}
  *
  * 文件不存在 → 按模板渲染一份；已存在 → 只改给了的键（保留注释、顺序、其它段）；
@@ -73,11 +75,12 @@ extern "C" {
  * 1 → 六个生命周期/问答方法 + 插件列表、插件详情、两个 TDLib 状态查询
  *     （`nativeAuthState()` / `nativeConnectionState()`）、TDLib JSON 请求、
  *     本线程最后一次错误，共十二个 native 方法；
- *     另有 **`nativeInitConfig`**（v1 内追加的可选方法，写/改 fuyubot.toml）。
+ *     另有 **`nativeInitConfig`**（v1 内追加的可选方法，写/改 fuyubot.toml）；
+ *     **`nativeGetProxy` / `nativeSetProxy`**（v1 内尾部追加的可选方法，读 / 写 `[proxy]`）。
  *     旧 Java 类里没有它只会让这一个绑不上，其余照常（逐个注册）。
  *
- * 本库从未发布过，所以首个版本就是 1：十二个方法 + 一个可选的配置初始化方法，
- * 都是同一个 v1 契约，没有历史 v2。
+ * 本库从未发布过，所以首个版本就是 1：十二个方法 + 可选的 `nativeInitConfig` /
+ * `nativeGetProxy` / `nativeSetProxy`，都是同一个 v1 契约，没有历史 v2。
  */
 #define FUYUBOT_JNI_ABI 1
 
@@ -96,6 +99,40 @@ int32_t fuyubot_abi_version(void);
  * 参数错（JSON 非法 / root 不是绝对路径 / 级别名写错）= FUYUBOT_ARG；
  * 写盘失败 = FUYUBOT_INTERNAL。细节都在 last_error()。失败原因见文件头的 JSON 说明。 */
 int32_t fuyubot_config_init(const char *json);
+
+/* ---- 代理设置（[proxy] 段，Telegram / TDLib 连接） ------------------
+ *
+ * 代理配置与其它配置一样只落在 `<root>/fuyubot.toml` 的 `[proxy]` 段；
+ * 这两个接口不要求运行时在跑，改完在下次 `fuyubot_start` / 重启后生效。
+ *
+ * 支持的 type：
+ *   "none"   直连（默认）
+ *   "socks5" server / port，可选 username / password
+ *   "http"   server / port，可选 username / password / http_only
+ *   "mtproto" server / port / secret（十六进制密钥）
+ *
+ * fuyubot_get_proxy(root) 返回 <root>/fuyubot.toml 的当前 [proxy]（没有文件 =
+ * 默认值，不报错）：
+ *
+ *   {"type":"socks5","server":"127.0.0.1","port":1080,"username":"u",
+ *    "http_only":false,"has_password":true,"has_secret":false,
+ *    "valid":true,"error":null}
+ *
+ * 凭据不回显：password / secret 只给 has_password / has_secret。
+ * valid=false 时 error 是校验失败的原因。root 不是绝对路径 / 配置不合法 =
+ * NULL，原因看 last_error()。返回线程局部缓冲。
+ *
+ * fuyubot_set_proxy(json) 写 [proxy]：省略的字段 = 不动那个键，
+ * `{"root":"…","type":"none"}` 即关闭代理。JSON 形状：
+ *
+ *   {"root":"/data/…/files","type":"socks5","server":"127.0.0.1","port":1080,
+ *    "username":"u","password":"p","http_only":false,"secret":""}
+ *
+ * 按「文件里现有配置 + 本次补丁」校验：写错 = FUYUBOT_ARG（文件不动），
+ * 写盘失败 = FUYUBOT_INTERNAL，成功 = FUYUBOT_OK。
+ */
+const char *fuyubot_get_proxy(const char *root);
+int32_t fuyubot_set_proxy(const char *json);
 
 /* 起运行时；立即返回。成功 = FUYUBOT_OK（不代表已登录，看日志 / onState）。 */
 int32_t fuyubot_start(const char *options_json);
@@ -216,7 +253,7 @@ const char *fuyubot_td_request(const char *request_json, int32_t timeout_ms);
 /*
  * ---- JNI 契约 ----
  *
- * 绑定在**运行期**做：`JNI_OnLoad` 里用 `RegisterNatives` 把十二个方法绑到
+ * 绑定在**运行期**做：`JNI_OnLoad` 里用 `RegisterNatives` 把十五个方法绑到
  * `com.catmoecircle.fuyubot.runtime.Native`（默认值）。构建时给
  * `FUYUBOT_JNI_CLASS=com/你的/包/Native` 就能换包名——**必须是 `/` 分隔的内部名**，
  * 且换完不用改任何函数名（导出符号里根本没有 `Java_...`）。
@@ -240,6 +277,9 @@ const char *fuyubot_td_request(const char *request_json, int32_t timeout_ms);
  *     public native String nativeConnectionState();         // 连接状态 JSON；没起来 = known:false
  *     public native String nativeTdRequest(String requestJson, long timeoutMs); // 阻塞
  *     public native String nativeLastError();               // 本线程最后一次错误
+ *     // ---- 代理设置（可选，尾部追加；旧类没有只影响这两个方法） ----
+ *     public native String nativeGetProxy(String root);     // [proxy] JSON，不回显凭据
+ *     public native int    nativeSetProxy(String json);     // 写 [proxy]，省略字段不动
  * }
  *
  * `nativeRegister` 在 JNI 层是 `(Ljava/lang/Object;)I`：回调只按**方法名 + 签名**调

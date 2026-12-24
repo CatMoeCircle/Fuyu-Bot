@@ -46,6 +46,20 @@ repo = "CatMoeCircle/Fuyu-Bot"
 path = ""           # 留空自动找 tdjson
 log_verbosity = 1
 
+[proxy]
+# Telegram 连接代理：none（直连，默认）/ socks5 / http / mtproto。
+# 改完要重启实例（`fuyubot login` 时也会用这一份设置）。
+type = "none"
+server = ""
+port = 0
+# SOCKS5 / HTTP 代理的登录凭据（可选；只留在本文件，不回显、不进插件配置树）。
+username = ""
+password = ""
+# HTTP 代理：true = 只支持普通 HTTP 请求、不支持 HTTP CONNECT。
+http_only = false
+# MTProto 代理的十六进制密钥（type = "mtproto" 时必填）。
+secret = ""
+
 # 插件配置：[plugin.<插件名>]，例如
 # [plugin.fuyubot.manage]
 # reply_prefix = "已安装插件："

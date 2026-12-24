@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::client::{Routed, TdClient, TdlibError};
+use crate::proxy::PendingProxy;
 
 /// 账号类型。**配置里记它**（用户拍板：bot 与 user 必须分开）。
 ///
@@ -486,6 +487,10 @@ pub enum LoginError {
 
     #[error("等了 {seconds} 秒还没登录完，停在 {last_state}")]
     Timeout { seconds: u64, last_state: String },
+
+    /// TDLib 拒绝了代理设置（`addProxy` 返回了错误）。
+    #[error("设置代理失败：{0}")]
+    Proxy(String),
 }
 
 /// 问一个问题、把请求发出去。
@@ -591,6 +596,24 @@ pub fn log_in_with(
     budget: Duration,
     bypass: &mut dyn FnMut(Routed),
 ) -> Result<LoginOutcome, LoginError> {
+    log_in_with_pending(client, parameters, account, prompter, budget, bypass, None)
+}
+
+/// [`log_in_with`] 的内部实现：顺带核对一条**已经发出**的代理请求的响应。
+///
+/// 代理请求必须在 `setTdlibParameters` 之前先发出去排队（TDLib 在参数设置好之前
+/// 不会处理它），但不能原地等它的响应——参数还没发，永远等不到。所以把请求的 id
+/// 交给这个循环：它会收到 `setTdlibParameters` 的响应、再收到代理的 `addedProxy` /
+/// `ok`（成功：吞掉，不交给插件）或 `error`（严格模式下直接把登录判为失败）。
+pub(crate) fn log_in_with_pending(
+    client: &TdClient,
+    parameters: &TdlibParameters,
+    account: AccountType,
+    prompter: &mut dyn Prompter,
+    budget: Duration,
+    bypass: &mut dyn FnMut(Routed),
+    pending_proxy: Option<PendingProxy>,
+) -> Result<LoginOutcome, LoginError> {
     let deadline = Instant::now() + budget;
     let mut chosen: Option<LoginMethod> = None;
     let mut awaiting: Option<AuthState> = None;
@@ -602,6 +625,16 @@ pub fn log_in_with(
         };
         match routed {
             Routed::Response(response) => {
+                if let Some(pending) = pending_proxy {
+                    if response.id == pending.id {
+                        if pending.strict {
+                            if let Some(message) = response.error_message() {
+                                return Err(LoginError::Proxy(message.to_string()));
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let Some(message) = response.error_message() else {
                     // 不是错误：多半是插件 `start` 期发的请求的响应——交回去，别吞掉。
                     bypass(Routed::Response(response));

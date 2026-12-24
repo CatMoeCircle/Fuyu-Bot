@@ -31,7 +31,9 @@ use fuyubot_loader::{
     DylibPlugin, HostRuntime, LoadError, LogLevel, PluginCatalogEntry, PluginEntry, PluginLoader,
     UpdatePipeline, find_script, plugin_entries,
 };
-use fuyubot_tdlib::{AccountType, ReceiveLoop, Session, SessionError, TdClient, TdlibParameters};
+use fuyubot_tdlib::{
+    AccountType, ProxyMode, ReceiveLoop, Session, SessionError, TdClient, TdlibParameters,
+};
 use serde_json::Value;
 
 use crate::host::{AppHost, AppState};
@@ -117,6 +119,9 @@ pub struct TdlibSettings {
     pub login_budget: Duration,
     /// `false` = 只接客户端、不走登录（CLI 的 `--no-login`）。
     pub login: bool,
+    /// Telegram 代理：`None` = 不动 TDLib 当前代理；`Some(Direct)` = 启动时停用已启用的代理；
+    /// `Some(Proxy)` = 用 `addProxy(enable = true)` 启用配置里的代理。
+    pub proxy: Option<ProxyMode>,
 }
 
 /// 一个跑起来的宿主：内核 + 宿主运行时 + 管线 +（可选）TDLib 会话 + 已装插件。
@@ -390,6 +395,7 @@ impl App {
         let parameters = settings.parameters.clone();
         let (account, budget) = (settings.account, settings.login_budget);
         let bot_token = settings.bot_token.clone();
+        let proxy = settings.proxy.clone();
 
         let pipeline = Arc::clone(&self.pipeline);
         let host = Arc::clone(&self.host);
@@ -402,7 +408,14 @@ impl App {
             HostPrompter::new(host.as_ref(), bot_token.as_deref()).with_state(td_state);
         // 登录窗口里 TDLib 已经在发东西（还有插件 start 期的响应）：一律转给管线，别吞。
         let mut bypass = |routed| pipeline.dispatch(routed);
-        session.login(&parameters, account, budget, &mut prompter, &mut bypass)?;
+        session.login(
+            &parameters,
+            account,
+            budget,
+            &mut prompter,
+            &mut bypass,
+            proxy.as_ref(),
+        )?;
 
         // 账户信息交给运行时：插件的 `on_command` 靠 `fuyubot.host.identity` 判断点名的是谁。
         match session.me() {

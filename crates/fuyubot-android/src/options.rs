@@ -200,6 +200,7 @@ impl Options {
                 login_budget: LOGIN_BUDGET,
                 // 总要走一次登录：有 session 就是「直接 Ready」，没有就走交互。
                 login: true,
+                proxy: Some(resolved.config.proxy.mode()?),
             }),
             host,
         })
@@ -230,16 +231,6 @@ mod tests {
     use fuyubot_app::LogLevel;
     use fuyubot_app::config::InitRequest;
     use serde_json::json;
-
-    /// 测试里的 root：**必须按平台给绝对路径**——Windows 上 `/data/...` 不是绝对路径
-    /// （没有盘符），而校验本身是对的（Android 上它确实是绝对的）。
-    fn root() -> &'static str {
-        if cfg!(windows) {
-            "C:/data/user/0/com.example.bot/files"
-        } else {
-            "/data/user/0/com.example.bot/files"
-        }
-    }
 
     /// 每个测试一个干净的目录（`target/test-tmp/`，别用 `temp_dir()`：MSYS 会把 TEMP 改成 /tmp）。
     fn scratch(name: &str) -> PathBuf {

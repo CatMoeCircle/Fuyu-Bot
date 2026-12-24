@@ -47,6 +47,9 @@ pub struct Config {
     pub update: Update,
     #[serde(default)]
     pub tdlib: Tdlib,
+    /// Telegram 连接代理（`[proxy]`）：TDLib 的 `addProxy` / `disableProxy`。
+    #[serde(default)]
+    pub proxy: Proxy,
     /// 每个插件自己的配置段：`[plugin.<插件名>]`。插件名是点分的（如 `fuyubot.manage`），
     /// 在 TOML 里自然写成嵌套表 `[plugin.fuyubot.manage]`——所以这里存整棵 `plugin` 表
     /// （`toml::Value`），宿主把插件名当**点路径**在它里面下钻。
@@ -66,6 +69,7 @@ impl Default for Config {
             plugins: Plugins::default(),
             update: Update::default(),
             tdlib: Tdlib::default(),
+            proxy: Proxy::default(),
             plugin: empty_table(),
         }
     }
@@ -367,6 +371,175 @@ impl Tdlib {
             .unwrap_or(fuyubot_tdlib::DEFAULT_LOG_VERBOSITY)
             .max(0)
     }
+}
+
+/// `[proxy]`：Telegram 连接代理。
+///
+/// `type` 认 `none`（默认，直连）/ `socks5` / `http` / `mtproto`。各类型的字段：
+/// - `socks5` / `http`：`server`、`port`，可选 `username` / `password`；
+///   `http` 另有 `http_only`（只支持普通 HTTP 请求、不支持 HTTP CONNECT）。
+/// - `mtproto`：`server`、`port`、`secret`（十六进制密钥）。
+///
+/// 凭据边界：`password` 与 `secret` 不进 `to_json()`（插件经 `get_config` 读不到），
+/// 但 TDLib 启动时需要它们——所以它们仍留在 `fuyubot.toml` 里（与 `api_hash` 同一条例外）。
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Proxy {
+    /// `none` / `socks5` / `http` / `mtproto`（大小写不敏感，空/缺省 = `none`）。
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub port: Option<i64>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub http_only: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub secret: Option<String>,
+}
+
+impl Proxy {
+    /// 归一化后的类型名（缺省 = `none`）。
+    pub fn kind(&self) -> String {
+        self.kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("none")
+            .to_ascii_lowercase()
+    }
+
+    /// 把补丁（`None` = 不动）盖到当前值上，用来在写盘前校验**合并后**的配置。
+    pub fn merged(&self, patch: &Proxy) -> Proxy {
+        Proxy {
+            kind: patch.kind.clone().or_else(|| self.kind.clone()),
+            server: patch.server.clone().or_else(|| self.server.clone()),
+            port: patch.port.or(self.port),
+            username: patch.username.clone().or_else(|| self.username.clone()),
+            password: patch.password.clone().or_else(|| self.password.clone()),
+            http_only: patch.http_only.or(self.http_only),
+            secret: patch.secret.clone().or_else(|| self.secret.clone()),
+        }
+    }
+
+    /// 校验并转成 TDLib 的选择。`none` 返回 [`ProxyMode::Direct`]；
+    /// 其余类型要求 `server` / `port`（以及 MTProto 的 `secret`）合法。
+    pub fn mode(&self) -> Result<fuyubot_tdlib::ProxyMode, String> {
+        use fuyubot_tdlib::{ProxyMode, ProxySettings, ProxyType};
+
+        let kind = self.kind();
+        if matches!(kind.as_str(), "none" | "off" | "direct") {
+            return Ok(ProxyMode::Direct);
+        }
+        let server = self
+            .server
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                format!("[proxy].type = \"{kind}\" 时必须填 [proxy].server（域名或 IP）")
+            })?
+            .to_string();
+        let port = self.port.unwrap_or(0);
+        if !(1..=65535).contains(&port) {
+            return Err(format!(
+                "[proxy].port = {port} 不合法：必须是 1–65535 的整数"
+            ));
+        }
+        let port = port as u16;
+        let username = self.username.clone().unwrap_or_default();
+        let password = self.password.clone().unwrap_or_default();
+        let kind = match kind.as_str() {
+            "socks5" | "socks" => ProxyType::Socks5 { username, password },
+            "http" => ProxyType::Http {
+                username,
+                password,
+                http_only: self.http_only.unwrap_or(false),
+            },
+            "mtproto" => {
+                let secret = self
+                    .secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        "[proxy].type = \"mtproto\" 时必须填 [proxy].secret（十六进制密钥）"
+                            .to_string()
+                    })?
+                    .to_string();
+                if !secret.chars().all(|ch| ch.is_ascii_hexdigit()) || secret.len() % 2 != 0 {
+                    return Err(
+                        "[proxy].secret 必须是偶数位的十六进制字符串（如 c2d9357…）".to_string()
+                    );
+                }
+                ProxyType::Mtproto { secret }
+            }
+            other => {
+                return Err(format!(
+                    "[proxy].type = \"{other}\" 认不出来，只能写 none / socks5 / http / mtproto"
+                ));
+            }
+        };
+        Ok(ProxyMode::Proxy(ProxySettings { server, port, kind }))
+    }
+
+    /// 只做校验（写配置前用）。
+    pub fn validate(&self) -> Result<(), String> {
+        self.mode().map(|_| ())
+    }
+
+    /// 给人看的一句摘要（`config` 输出与配置页共用）。
+    pub fn summary(&self) -> String {
+        let kind = self.kind();
+        if matches!(kind.as_str(), "none" | "off" | "direct") {
+            return "none（直连）".to_string();
+        }
+        let server = self.server.as_deref().unwrap_or("").trim();
+        let port = self.port.unwrap_or(0);
+        format!("{kind}（{server}:{port}）")
+    }
+}
+
+/// 文本级写入 `[proxy]` 段的若干键（`None` = 不动那个键），先按合并后的配置校验。
+///
+/// 校验失败返回 `Err` 且不动文件；写盘失败同样 `Err`。返回有没有真的改动。
+/// TUI 的单键写回走 `set_config_value`；这个函数供 `init_config` 与 JNI 的
+/// 「一次提交整个代理设置」共用。
+pub fn write_proxy_values(path: &Path, patch: &Proxy) -> Result<bool, String> {
+    let current = load_config(path)?;
+    current.proxy.merged(patch).mode()?;
+    let mut changed = false;
+    if let Some(kind) = patch.kind.as_deref() {
+        let normalized = kind.trim().to_ascii_lowercase();
+        changed |= set_config_value(path, "proxy", "type", &quote_toml_string(&normalized))?;
+    }
+    if let Some(server) = patch.server.as_deref() {
+        changed |= set_config_value(path, "proxy", "server", &quote_toml_string(server.trim()))?;
+    }
+    if let Some(port) = patch.port {
+        changed |= set_config_value(path, "proxy", "port", &port.to_string())?;
+    }
+    if let Some(username) = patch.username.as_deref() {
+        changed |= set_config_value(
+            path,
+            "proxy",
+            "username",
+            &quote_toml_string(username.trim()),
+        )?;
+    }
+    if let Some(password) = patch.password.as_deref() {
+        changed |= set_config_value(path, "proxy", "password", &quote_toml_string(password))?;
+    }
+    if let Some(http_only) = patch.http_only {
+        changed |= set_config_value(path, "proxy", "http_only", &http_only.to_string())?;
+    }
+    if let Some(secret) = patch.secret.as_deref() {
+        changed |= set_config_value(path, "proxy", "secret", &quote_toml_string(secret.trim()))?;
+    }
+    Ok(changed)
 }
 
 impl Config {
@@ -918,6 +1091,54 @@ pub fn config_lines(config_path: &Path, root: &Path, config: &Config) -> Vec<Str
             "[tdlib]     log_verbosity= {}",
             config.tdlib.log_verbosity()
         ),
+        format!("[proxy]     type         = {}", config.proxy.kind()),
+        format!(
+            "[proxy]     server       = {}",
+            match config.proxy.mode() {
+                Ok(_) => config.proxy.summary(),
+                Err(error) => format!("⚠️ {error}"),
+            }
+        ),
+        format!(
+            "[proxy]     username     = {}",
+            config
+                .proxy
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("（空）")
+        ),
+        format!(
+            "[proxy]     password     = {}",
+            if config
+                .proxy
+                .password
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            {
+                "已保存（不回显）"
+            } else {
+                "（未设置）"
+            }
+        ),
+        format!(
+            "[proxy]     http_only    = {}",
+            config.proxy.http_only.unwrap_or(false)
+        ),
+        format!(
+            "[proxy]     secret       = {}",
+            if config
+                .proxy
+                .secret
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                "已保存（不回显）"
+            } else {
+                "（未设置）"
+            }
+        ),
         // Bot Token / 手机号 / 两步验证密码**仍然不落盘**：session 有效后它们用不上，
         // 落了只是多一份明文。api_hash 是例外（每次冷启动都要发，见上面那行的注释）。
         "凭据        Bot Token / 手机号 / 密码不落盘（TG_BOT_TOKEN 或交互输入）".to_owned(),
@@ -993,6 +1214,8 @@ pub struct InitRequest {
     pub tdlib_log_verbosity: Option<i32>,
     /// `[tdlib].path`。
     pub tdlib_path: Option<String>,
+    /// `[proxy]` 的补丁：`None` = 不动代理设置；`Some` 里为 `None` 的字段同样不动。
+    pub proxy: Option<Proxy>,
     /// `true` = 整份重写模板（**会丢注释与 `[plugin.*]` 段**，只在用户明确要求时用）。
     pub overwrite: bool,
 }
@@ -1005,6 +1228,15 @@ pub struct InitRequest {
 ///   与面板的 [`set_config_value`] 是同一条路径。
 pub fn init_config(root: &Path, request: &InitRequest) -> Result<PathBuf, String> {
     let path = root.join(CONFIG_FILE);
+    // 代理补丁先按「现有文件 + 补丁」校验，别等写到一半才发现类型 / 端口不合法。
+    if let Some(patch) = &request.proxy {
+        let current = if path.is_file() {
+            load_config(&path)?.proxy
+        } else {
+            Proxy::default()
+        };
+        current.merged(patch).validate()?;
+    }
     if request.overwrite || !path.exists() {
         let name = request
             .name
@@ -1062,6 +1294,9 @@ pub fn init_config(root: &Path, request: &InitRequest) -> Result<PathBuf, String
     }
     if let Some(raw) = request.tdlib_path.as_deref() {
         set_config_value(&path, "tdlib", "path", &quote_toml_string(raw.trim()))?;
+    }
+    if let Some(patch) = &request.proxy {
+        write_proxy_values(&path, patch)?;
     }
     Ok(path)
 }
@@ -1895,5 +2130,207 @@ mod tests {
             plugins.resolved_registry_urls(),
             vec!["https://legacy.test/index.json".to_owned()]
         );
+    }
+
+    fn proxy(kind: &str, server: &str, port: i64) -> Proxy {
+        Proxy {
+            kind: Some(kind.to_string()),
+            server: Some(server.to_string()),
+            port: Some(port),
+            ..Proxy::default()
+        }
+    }
+
+    #[test]
+    fn proxy_defaults_to_direct_and_template_parses() {
+        assert!(matches!(
+            Proxy::default().mode().unwrap(),
+            fuyubot_tdlib::ProxyMode::Direct
+        ));
+        let parsed: Config = toml::from_str(&render_template("demo", 1)).unwrap();
+        assert_eq!(parsed.proxy.kind(), "none");
+        assert!(matches!(
+            parsed.proxy.mode().unwrap(),
+            fuyubot_tdlib::ProxyMode::Direct
+        ));
+    }
+
+    #[test]
+    fn proxy_modes_cover_socks5_http_and_mtproto() {
+        use fuyubot_tdlib::{ProxyMode, ProxyType};
+
+        let socks = Proxy {
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            ..proxy("socks5", "127.0.0.1", 1080)
+        };
+        match socks.mode().unwrap() {
+            ProxyMode::Proxy(settings) => {
+                assert_eq!(settings.server, "127.0.0.1");
+                assert_eq!(settings.port, 1080);
+                assert!(matches!(
+                    settings.kind,
+                    ProxyType::Socks5 { ref username, ref password }
+                        if username == "u" && password == "p"
+                ));
+            }
+            ProxyMode::Direct => panic!("socks5 不该被当成直连"),
+        }
+
+        let http = Proxy {
+            http_only: Some(true),
+            ..proxy("HTTP", " proxy.example.com ", 8080)
+        };
+        match http.mode().unwrap() {
+            ProxyMode::Proxy(settings) => {
+                assert_eq!(settings.server, "proxy.example.com");
+                assert!(matches!(
+                    settings.kind,
+                    ProxyType::Http {
+                        http_only: true,
+                        ..
+                    }
+                ));
+            }
+            ProxyMode::Direct => panic!("http 不该被当成直连"),
+        }
+
+        let mtproto = Proxy {
+            secret: Some("0123456789abcdef0123456789abcdef".to_string()),
+            ..proxy("mtproto", "mt.example.com", 443)
+        };
+        match mtproto.mode().unwrap() {
+            ProxyMode::Proxy(settings) => {
+                assert!(matches!(settings.kind, ProxyType::Mtproto { .. }));
+            }
+            ProxyMode::Direct => panic!("mtproto 不该被当成直连"),
+        }
+
+        for kind in ["off", "direct", "none", ""] {
+            assert!(matches!(
+                proxy(kind, "ignored", 0).mode().unwrap(),
+                ProxyMode::Direct
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_proxy_modes_are_reported_with_context() {
+        let cases = [
+            (proxy("socks5", "", 1080), "server"),
+            (proxy("socks5", "127.0.0.1", 0), "port"),
+            (proxy("socks5", "127.0.0.1", 70000), "port"),
+            (proxy("nope", "127.0.0.1", 1080), "type"),
+            (
+                Proxy {
+                    secret: Some("xyz".to_string()),
+                    ..proxy("mtproto", "mt.example.com", 443)
+                },
+                "secret",
+            ),
+            (
+                Proxy {
+                    secret: Some("not-hex-at-all".to_string()),
+                    ..proxy("mtproto", "mt.example.com", 443)
+                },
+                "secret",
+            ),
+        ];
+        for (config, needle) in cases {
+            let error = config.mode().unwrap_err();
+            assert!(error.contains(needle), "{error} 里没提 {needle}");
+        }
+    }
+
+    #[test]
+    fn proxy_password_and_secret_stay_out_of_the_plugin_config_tree() {
+        let root = temp("proxy-secrets");
+        let path = root.join(CONFIG_FILE);
+        std::fs::write(
+            &path,
+            "[proxy]\ntype = \"socks5\"\nserver = \"127.0.0.1\"\nport = 1080\nusername = \"u\"\npassword = \"p\"\nsecret = \"abcdef\"\n",
+        )
+        .unwrap();
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.proxy.password.as_deref(), Some("p"));
+        assert_eq!(config.proxy.secret.as_deref(), Some("abcdef"));
+        let json = config.to_json().unwrap();
+        assert_eq!(
+            json.pointer("/proxy/username").and_then(|v| v.as_str()),
+            Some("u")
+        );
+        assert!(json.pointer("/proxy/password").is_none(), "{json}");
+        assert!(json.pointer("/proxy/secret").is_none(), "{json}");
+        let lines = config_lines(&path, &root, &config).join("\n");
+        assert!(!lines.contains("password = p"), "{lines}");
+        assert!(lines.contains("已保存（不回显）"), "{lines}");
+    }
+
+    #[test]
+    fn write_proxy_values_validates_merged_config_before_touching_the_file() {
+        let root = temp("proxy-write");
+        let path = root.join(CONFIG_FILE);
+        std::fs::write(&path, render_template("demo", 1)).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        // 只给 type + server，端口沿用文件里的 0 → 不合法，文件不动。
+        let bad = Proxy {
+            kind: Some("socks5".to_string()),
+            server: Some("127.0.0.1".to_string()),
+            ..Proxy::default()
+        };
+        let error = write_proxy_values(&path, &bad).unwrap_err();
+        assert!(error.contains("port"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // 补齐 port 后成功；注释与其它段保留。
+        let good = Proxy {
+            port: Some(1080),
+            ..bad
+        };
+        assert!(write_proxy_values(&path, &good).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Telegram 连接代理"), "{text}");
+        assert!(text.contains("[telegram]"), "{text}");
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.proxy.kind(), "socks5");
+        assert_eq!(config.proxy.port, Some(1080));
+
+        // 补丁里没给的字段不动（仍保留 socks5 的 server/port）。
+        let disable = Proxy {
+            kind: Some("none".to_string()),
+            ..Proxy::default()
+        };
+        assert!(write_proxy_values(&path, &disable).unwrap());
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.proxy.kind(), "none");
+        assert_eq!(config.proxy.server.as_deref(), Some("127.0.0.1"));
+        assert!(matches!(
+            config.proxy.mode().unwrap(),
+            fuyubot_tdlib::ProxyMode::Direct
+        ));
+    }
+
+    #[test]
+    fn init_config_accepts_a_proxy_patch_and_rejects_bad_values() {
+        let root = temp("proxy-init");
+        let bad = InitRequest {
+            proxy: Some(proxy("socks5", "127.0.0.1", 0)),
+            ..InitRequest::default()
+        };
+        assert!(init_config(&root, &bad).is_err());
+        assert!(!root.join(CONFIG_FILE).exists(), "校验失败不该落盘");
+
+        let good = InitRequest {
+            name: Some("demo".to_string()),
+            api_id: Some(123),
+            proxy: Some(proxy("http", "proxy.example.com", 8080)),
+            ..InitRequest::default()
+        };
+        let path = init_config(&root, &good).unwrap();
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.proxy.kind(), "http");
+        assert_eq!(config.proxy.server.as_deref(), Some("proxy.example.com"));
+        assert_eq!(config.proxy.port, Some(8080));
     }
 }
