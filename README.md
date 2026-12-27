@@ -7,8 +7,9 @@ Telegram 连接，每个插件都是独立编译的动态库，按需加载、�
 
 ## 特性
 
-- **插件就是动态库**：`.dll` / `.so` / `.dylib`，Rust、C、C++、Go、Python、JS / TS 都能写。
+- **插件就是动态库**：`.dll` / `.so` / `.dylib`，Rust、C、C++、Go 都能写。
   插件只认少数几个导出符号加一张宿主编排表（`HostApiVTable`），跨语言共享同一份契约。
+  脚本插件（Python / JS / TS）已取消，`FuyuBot-Script` 仓库已归档，不再支持。
 - **一个进程，两种账号**：bot（Bot Token）与 user（手机号 / 验证码 / 扫码）走同一套授权状态机，
   登录态由 TDLib 自己落盘，下次启动直接复用。
 - **下载即用**：Release 包里可执行文件、TDLib（`tdjson`）与内置插件都是齐的，不需要装 Rust，
@@ -17,7 +18,7 @@ Telegram 连接，每个插件都是独立编译的动态库，按需加载、�
 - **内核与机制分离**：`Context` 按名字寻址的服务表，加上事件 / 服务 / 工具 / 中间件四个机制 crate，
   组合全部发生在宿主层。
 - **运行期可控**：实例锁、优雅停止、平台面板（启停实例、插件开关、日志过滤与级别、配置编辑）。
-- **TDLib 运行时加载**：五级定位（环境变量 → 随包分发 → exe 同级 → 系统库 → 裸库名），
+- **TDLib 运行时加载**：按优先级定位（环境变量 → vendored → exe 同级 → Linux 带版本系统库 → 裸库名），
   换 TDLib 不用重编。
 - **全链路 tracing**：命令结果、宿主诊断、插件日志、TDLib 更新是同一份 `时间 来源 级别 内容`
   格式，各带颜色。
@@ -228,7 +229,7 @@ city = "上海"
 
 插件经 ABI 读写它：`get_config(section, key)` 能读**任意**段（自己 + 别人），
 `set_config(key, value)` 只能写**自己**那段（宿主按调用者身份判定）。
-Rust / C / Python / JS 四种写法见
+Rust / C / C++ / Go 写法见
 [配置文件](https://catmoecircle.github.io/FuyuBot-docs/docs/usage/config)。
 
 配置分三层（后者只填前者的缺失键）：插件包里的 `config.default.toml` <
@@ -240,18 +241,13 @@ Rust / C / Python / JS 四种写法见
 内置三个：`/start`、`/help`、`/plugins`（`/plugins` 只给主人，需配 `[roles].owners`）；
 它们也按下面的 bundle 格式装成
 `plugins/<id>/`（`init` / `run` 自动完成，旧版本的平铺 dll 会就地迁移）。
-自己的插件放进 `plugins/`：Rust / C / C++ / Go 编成动态库；
-Python / JS / TS 写脚本目录，由 [`fuyubot-script`](https://github.com/CatMoeCircle/FuyuBot-Script)
-托管（从它的 Release 下 `fuyubot-script-<OS>-<平台>.zip`，解压到 `plugins/`）：
-
-```bash
-pip install fuyubot    # Python 脚本薄 SDK
-bun add fuyubot        # JS / TS 脚本薄 SDK
-```
+自己的插件放进 `plugins/`：Rust / C / C++ / Go 编成动态库。
+**脚本插件已取消**：`FuyuBot-Script` 仓库已归档，不再支持。
 
 Rust 插件直接依赖 [`fuyubot-abi`](https://crates.io/crates/fuyubot-abi) 写 `define_plugin!`；
-C / C++ 用 `fuyubot_abi::PLUGIN_HEADER`。脚手架、示例与各语言模板见
-[文档站的「插件开发」](https://catmoecircle.github.io/FuyuBot-docs/docs/plugin/)。
+C / C++ 用 `fuyubot_abi::PLUGIN_HEADER`，也可以直接从
+[文档站下载 `fuyubot_plugin.h`](https://catmoecircle.github.io/FuyuBot-docs/downloads/fuyubot_plugin.h)。
+脚手架、示例与各语言模板见[文档站的「插件开发」](https://catmoecircle.github.io/FuyuBot-docs/docs/plugin/)。
 
 插件用你自己的工具链编（`cargo build`、`cl /LD`、`gcc -shared`…），`plugin install` 负责把编好的
 产物复制进插件目录：
@@ -268,7 +264,7 @@ fuyubot plugin install <插件工程目录> --plugin-dir <插件目录>
 | 去哪 | 看什么 |
 | --- | --- |
 | [FuyuBot-Docs](https://github.com/CatMoeCircle/FuyuBot-Docs) | **使用文档站**：安装、配置、运行、回放、排错 |
-| [FuyuBot-Script](https://github.com/CatMoeCircle/FuyuBot-Script) | 脚本插件宿主（Python / JS / TS）+ 两个薄 SDK |
+| [FuyuBot-Script](https://github.com/CatMoeCircle/FuyuBot-Script) | **已归档，不再支持**（原脚本插件宿主与 SDK） |
 | [FuyuBot-for-Android](https://github.com/CatMoeCircle/FuyuBot-for-Android) | Android 图形客户端（fuyuTD）：Kotlin + Compose 壳，内核随 APK 内置 |
 | [架构与数据流](https://catmoecircle.github.io/FuyuBot-docs/docs/dev/architecture/) | 内核、更新管线、绑定层与数据流 |
 | [调用 TDLib](https://catmoecircle.github.io/FuyuBot-docs/docs/plugin/tdlib/) | `td_invoke`、响应通道、`fuyubot-simplify` 全量对照 |

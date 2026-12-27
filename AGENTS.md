@@ -1,5 +1,10 @@
 # AGENTS.md — fuyubot
 
+> ⚠️ **2026-12-28：脚本插件已取消，`FuyuBot-Script` 仓库已归档，不再支持。**
+> 本文中涉及 FuyuBot-Script、脚本插件（`plugins/scripts/`、Python / JS / TS 脚本）的条目
+> 属于历史记录，不再作为当前行为依据；插件统一用 Rust / C / C++ / Go 写动态库。
+> 当前公开文档见 [FuyuBot-Docs](https://catmoecircle.github.io/FuyuBot-docs/)。
+
 ## 这是什么
 
 基于 TDLib 的 Telegram bot / user 框架：**一个宿主进程 + N 个动态库插件**。
